@@ -5,28 +5,52 @@ import Link from "next/link";
 import {
   ArrowDown,
   ArrowLeft,
-  Braces,
   Check,
   Clapperboard,
+  Eye,
+  EyeOff,
+  Gamepad2,
   Inbox,
+  MapPin,
   Megaphone,
+  MessageSquare,
   Pause,
   Play,
   RotateCcw,
+  Send,
   Settings2,
   SkipForward,
+  Smartphone,
   Square,
-  Target,
-  Terminal,
   Trophy,
-  Wrench,
+  Volume2,
   X,
   Zap,
 } from "lucide-react";
-import { Badge, Btn, Card, ErrorText, Field, IconBtn, Input, StatusBadge, Textarea } from "@/components/ui";
+import { Badge, Btn, ErrorText, Field, IconBtn, Input, StatusBadge, Textarea } from "@/components/ui";
+import { confirmDialog } from "@/components/ConfirmHost";
 import { Dropdown } from "@/components/Dropdown";
 import { api, apiPatch, apiPost } from "@/components/api";
-import type { Audience, AttributeDef, Character, ClothingSlot, FinishCondition, Garment, Place, Scene, SimEvent, SceneStatus, StreamMessage, ApiLog, Tool, CharacterScore, ToolRequest, ShopProduct } from "@/lib/types";
+import { EventFeedItem, type SceneParticipant } from "@/components/scene/EventFeedItem";
+import { ParticipantSidebar } from "@/components/scene/ParticipantSidebar";
+import { ApiInspectorDrawer } from "@/components/scene/ApiInspectorDrawer";
+import type {
+  ApiLog,
+  AttributeDef,
+  Audience,
+  CharacterScore,
+  ClothingSlot,
+  FinishCondition,
+  Garment,
+  Place,
+  Scene,
+  SceneStatus,
+  ShopProduct,
+  SimEvent,
+  StreamMessage,
+  Tool,
+  ToolRequest,
+} from "@/lib/types";
 
 interface RequestRow extends ToolRequest {
   characterName: string;
@@ -34,7 +58,7 @@ interface RequestRow extends ToolRequest {
   sceneName: string;
 }
 
-/** Активное предложение сцены (GET /api/scenes/:id/offers) — для выбора в ручном ответе. */
+/** Активное предложение сцены (GET /api/scenes/:id/offers). */
 interface SceneOffer {
   id: number;
   toolName: string;
@@ -48,18 +72,18 @@ interface SceneOffer {
   args: Record<string, unknown>;
 }
 
-/** Пресеты паузы между ходами агентов (мс) — регулятор «вайба» в шапке. */
-const DELAY_PRESETS = [0, 1000, 2000, 5000, 10000, 15000, 30000];
+/** Канал речевого ввода от имени персонажа в нижней панели. */
+type SpeechChannel = "say" | "whisper" | "text_message" | "thought";
 
+/** Пресеты паузы между ходами агентов (мс). */
+const DELAY_PRESETS = [0, 1000, 2000, 5000, 10000, 15000, 30000];
 const delayLabel = (ms: number) => (ms === 0 ? "пауза: выкл" : `пауза: ${ms / 1000} с`);
 
-/** Варианты места действия: только реестр мест (/api/places) плюс «не задано». */
 const placeOptionsOf = (places: Place[]) => [
   { value: "", label: "— не задано —" },
   ...places.map((p) => ({ value: p.name, label: p.name })),
 ];
 
-/** Заготовка условия авто-финиша выбранного типа (привязка к персонажу сохраняется). */
 function makeCondition(type: FinishCondition["type"], characterId?: number): FinishCondition {
   const base: FinishCondition =
     type === "toolCall"
@@ -70,7 +94,6 @@ function makeCondition(type: FinishCondition["type"], characterId?: number): Fin
   return characterId == null ? base : { ...base, characterId };
 }
 
-/** Правка условия авто-финиша: поля со значением undefined удаляются (напр. characterId). */
 function patchCondition(c: FinishCondition, patch: Record<string, unknown>): FinishCondition {
   const next = { ...c } as Record<string, unknown>;
   for (const [k, v] of Object.entries(patch)) {
@@ -82,45 +105,32 @@ function patchCondition(c: FinishCondition, patch: Record<string, unknown>): Fin
 
 const PALETTE = [
   "text-violet-300",
+  "text-rose-300",
   "text-sky-300",
   "text-emerald-300",
   "text-amber-300",
-  "text-rose-300",
   "text-cyan-300",
   "text-fuchsia-300",
   "text-orange-300",
 ];
 
-interface Participant extends Character {
-  providerName: string;
-  providerKind: string;
-  validationSchemaId: number | null;
-  validationSchemaName: string | null;
-  goal: string | null;
-}
-
 interface SceneData {
   scene: Scene;
-  participants: Participant[];
+  participants: SceneParticipant[];
+  relations?: { fromId: number; toId: number; value: number }[];
   runtime: {
     status: SceneStatus;
     turn: number;
     nextCharacterId: number | null;
     spentApiCalls: number;
     spentTokens: number;
+    spentPromptTokens?: number;
+    spentCachedTokens?: number;
+    spentCostUsd?: number;
   };
 }
 
-function fmtTime(iso: string): string {
-  try {
-    return new Date(iso).toLocaleTimeString("ru-RU", { hour12: false });
-  } catch {
-    return "";
-  }
-}
-
-/** Видимость события персонажу (зеркало серверной модели): свои события, публичные
- *  и адресованные ему; чужие speech-события — мысли, их не слышит никто, кроме автора. */
+/** Видимость события персонажу (зеркало серверной модели). */
 function visibleForCharacter(ev: SimEvent, cid: number): boolean {
   if (ev.type === "speech") return ev.actorId === cid;
   if (ev.actorId === cid) return true;
@@ -138,12 +148,25 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
   const [error, setError] = useState("");
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState("");
-  const [directorText, setDirectorText] = useState("");
+  const [inputText, setInputText] = useState("");
   const [directorTarget, setDirectorTarget] = useState<string>("all");
+  /** Тип личной инъекции Архитектора: мягкая мысль (thought) или безумное желание (impulse). */
+  const [directorKind, setDirectorKind] = useState<"thought" | "impulse">("thought");
   /** Режим ввода: "director" | id персонажа */
   const [mode, setMode] = useState<string>("director");
-  /** Чья лента: "architect" (всё, без фильтра) | id персонажа (его видимость). */
+  /** Канал общения персонажа: вслух (say) | шёпот (whisper) | телефон (text_message) | мысль */
+  const [speechChannel, setSpeechChannel] = useState<SpeechChannel>("say");
+  /** Кому адресована реплика/шёпот/сообщение ("" = всем для say) */
+  const [speechTo, setSpeechTo] = useState<string>("");
+  /** Чья лента: "architect" (всё) | id персонажа (игровой режим без спойлеров). */
   const [feedView, setFeedView] = useState<string>("architect");
+  /** Показывать ли внутренние мысли (💭) в режиме Архитектора. */
+  const [showThoughts, setShowThoughts] = useState(true);
+  /** Идёт ли отправка реплики/сообщения из нижней панели. */
+  const [sending, setSending] = useState(false);
+  /** Текст ответной реплики при принятии/отклонении предложения из баннера игрока. */
+  const [offerWords, setOfferWords] = useState<Record<number, string>>({});
+
   const [tools, setTools] = useState<Tool[]>([]);
   const [showActions, setShowActions] = useState(false);
   const [actionToolId, setActionToolId] = useState<number | null>(null);
@@ -151,6 +174,9 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
   const [actionError, setActionError] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
   const [actionSearch, setActionSearch] = useState("");
+  /** Если true — в модалке действий выполнить действие, но не передавать ход ИИ сразу. */
+  const [keepTurnAfterAction, setKeepTurnAfterAction] = useState(false);
+
   const [apiQuery, setApiQuery] = useState<{ characterId: number; turn: number } | null>(null);
   const [apiLogs, setApiLogs] = useState<ApiLog[] | null>(null);
   const [showScores, setShowScores] = useState(false);
@@ -159,8 +185,9 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
   const [settingsForm, setSettingsForm] = useState({
     setting: "",
     rulesExtra: "",
-    turnDelayMs: 5000,
-    contextEvents: 60,
+    turnDelayMs: 2500,
+    maxTurns: 40,
+    contextEvents: 100,
     pauseForHumans: false,
     maxApiCallsPerScene: 300,
     maxTokensPerScene: 1000000,
@@ -170,26 +197,23 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
   });
   const [goalDrafts, setGoalDrafts] = useState<Record<string, string>>({});
   const [settingsSaved, setSettingsSaved] = useState(false);
-  /** Черновик авто-финиша: включён ли, условия («И») и сколько ходов доигрывать после. */
   const [finishOn, setFinishOn] = useState(false);
   const [finishConditions, setFinishConditions] = useState<FinishCondition[]>([]);
   const [finishDelay, setFinishDelay] = useState(2);
   const [showRequests, setShowRequests] = useState(false);
   const [requests, setRequests] = useState<RequestRow[] | null>(null);
-  /** Комментарий Архитектора к решению по заявке — свой на каждую заявку. */
   const [requestReasons, setRequestReasons] = useState<Record<number, string>>({});
   const [requestBusy, setRequestBusy] = useState(0);
-  /** Идёт ли ответ на предложение (id предложения) — для карточек в ленте. */
   const [offerBusy, setOfferBusy] = useState<number | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const lastIdRef = useRef(0);
   const [newCount, setNewCount] = useState(0);
-  /** Режим ввода выставлен вручную (тогглом) — дефолт больше не навязываем. */
+  /** Фиксируем, выбрал ли пользователь режим ввода / вид ленты вручную. */
   const modeTouchedRef = useRef(false);
+  const viewTouchedRef = useRef(false);
 
-  /** Слияние событий по id — устойчиво к гонкам REST-снимка и SSE. */
   const mergeEvents = useCallback((incoming: SimEvent[]) => {
     setEvents((prev) => {
       const byId = new Map<number, SimEvent>();
@@ -201,16 +225,22 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
   }, []);
 
   const charById = useMemo(() => {
-    const m = new Map<number, Participant>();
+    const m = new Map<number, SceneParticipant>();
     data?.participants.forEach((p) => m.set(p.id, p));
     return m;
   }, [data]);
+
+  const toolByName = useMemo(() => {
+    const m = new Map<string, Tool>();
+    tools.forEach((t) => m.set(t.name, t));
+    return m;
+  }, [tools]);
 
   const colorOf = useCallback(
     (cid: number | null) => {
       if (!data || cid == null) return "text-muted";
       const i = data.participants.findIndex((p) => p.id === cid);
-      return PALETTE[i % PALETTE.length];
+      return PALETTE[Math.max(0, i) % PALETTE.length];
     },
     [data]
   );
@@ -223,6 +253,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
         setting: d.scene.setting,
         rulesExtra: d.scene.config.rulesExtra ?? "",
         turnDelayMs: d.scene.config.turnDelayMs,
+        maxTurns: d.scene.config.maxTurns ?? 0,
         contextEvents: d.scene.config.contextEvents,
         pauseForHumans: d.scene.config.pauseForHumans ?? false,
         maxApiCallsPerScene: d.scene.config.maxApiCallsPerScene ?? 300,
@@ -237,11 +268,15 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
       setGoalDrafts(
         Object.fromEntries(d.participants.map((p) => [String(p.id), p.goal ?? ""]))
       );
-      // Дефолт режима ввода: если в сцене есть человек — говорим от его лица.
-      // Архитектора всегда можно вернуть тогглом (modeTouchedRef фиксирует выбор).
-      if (!modeTouchedRef.current && mode === "director") {
-        const human = d.participants.find((p) => p.isHuman);
-        if (human) setMode(String(human.id));
+      const human = d.participants.find((p) => p.isHuman);
+      // Если в сцене есть игрок-человек:
+      // 1) по умолчанию вводим от его лица;
+      // 2) по умолчанию включаем Игровой режим (глазами игрока, без спойлеров чужих целей и мыслей!).
+      if (!modeTouchedRef.current && human) {
+        setMode(String(human.id));
+      }
+      if (!viewTouchedRef.current && human) {
+        setFeedView(String(human.id));
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -252,7 +287,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     loadScene();
     api<SimEvent[]>(`/api/scenes/${sid}/events`)
       .then((initial) => {
-        // Снимок мог прийти позже SSE-событий — сливаем, а не затираем.
         setEvents((prev) => {
           if (prev.length === 0) {
             const sorted = [...initial].sort((a, b) => a.id - b.id);
@@ -267,7 +301,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     api<Tool[]>("/api/tools").then(setTools).catch(() => {});
   }, [sid, loadScene, mergeEvents]);
 
-  /** Полная перезагрузка ленты (после «Заново»): заменить список целиком. */
   const reloadEvents = useCallback(async () => {
     try {
       const fresh = await api<SimEvent[]>(`/api/scenes/${sid}/events`);
@@ -283,29 +316,64 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     try {
       setRequests(await api<RequestRow[]>(`/api/tool-requests?sceneId=${sid}`));
     } catch {
-      /* очередь не критична для комнаты */
+      /* не критично */
     }
   }, [sid]);
 
-  /** Живые предложения сцены: карточки в ленте и выбор в respond_to_offer. */
+  const [products, setProducts] = useState<ShopProduct[]>([]);
+  const [garments, setGarments] = useState<Garment[]>([]);
+  const [ownedGarments, setOwnedGarments] = useState<Garment[]>([]);
+  const [hasHiddenAttrs, setHasHiddenAttrs] = useState(false);
+  const [clothingSlots, setClothingSlots] = useState<ClothingSlot[]>([]);
+  const hasClothing = clothingSlots.length > 0;
+  const [places, setPlaces] = useState<Place[]>([]);
+  const [attrs, setAttrs] = useState<AttributeDef[]>([]);
+  const [offers, setOffers] = useState<SceneOffer[]>([]);
+
+  const attrByKey = useMemo(() => {
+    const m = new Map<string, AttributeDef>();
+    attrs.forEach((a) => m.set(a.key, a));
+    return m;
+  }, [attrs]);
+
   const loadOffers = useCallback(async () => {
     try {
       setOffers(await api<SceneOffer[]>(`/api/scenes/${sid}/offers`));
     } catch {
-      /* не критично для комнаты */
+      /* не критично */
     }
   }, [sid]);
 
   useEffect(() => {
     loadRequests();
-  }, [loadRequests]);
+    api<ShopProduct[]>("/api/products").then(setProducts).catch(() => {});
+    api<Garment[]>("/api/garments").then(setGarments).catch(() => {});
+    api<AttributeDef[]>("/api/attributes")
+      .then((list) => {
+        setAttrs(list);
+        setHasHiddenAttrs(list.some((a) => a.visibility === "hidden"));
+      })
+      .catch(() => {});
+    api<ClothingSlot[]>("/api/clothing-slots").then(setClothingSlots).catch(() => {});
+    api<Place[]>("/api/places").then(setPlaces).catch(() => {});
+    loadOffers();
+  }, [loadRequests, loadOffers]);
 
-  // SSE
+  useEffect(() => {
+    if (mode === "director") {
+      setOwnedGarments([]);
+      return;
+    }
+    api<{ owned: Garment[] }>(`/api/characters/${mode}/wardrobe`)
+      .then((w) => setOwnedGarments(w.owned ?? []))
+      .catch(() => setOwnedGarments([]));
+  }, [mode]);
+
+  // SSE подписка
   useEffect(() => {
     const es = new EventSource(`/api/stream?sceneId=${sid}`);
     es.onopen = () => {
       setConnected(true);
-      // После реконнекта догружаем то, что могли пропустить за время обрыва.
       if (lastIdRef.current > 0) {
         api<SimEvent[]>(`/api/scenes/${sid}/events?after=${lastIdRef.current}`)
           .then(mergeEvents)
@@ -323,7 +391,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
       if (msg.type === "event") {
         mergeEvents([msg.event]);
         if (!stickRef.current) setNewCount((n) => n + 1);
-        // Предложения живут своей жизнью (созданы/приняты агентами) — освежим.
         loadOffers();
       } else if (msg.type === "status") {
         setData((d) =>
@@ -336,6 +403,9 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                   nextCharacterId: msg.nextCharacterId,
                   spentApiCalls: msg.spentApiCalls ?? d.runtime.spentApiCalls,
                   spentTokens: msg.spentTokens ?? d.runtime.spentTokens,
+                  spentPromptTokens: msg.spentPromptTokens ?? d.runtime.spentPromptTokens,
+                  spentCachedTokens: msg.spentCachedTokens ?? d.runtime.spentCachedTokens,
+                  spentCostUsd: msg.spentCostUsd ?? d.runtime.spentCostUsd,
                 },
               }
             : d
@@ -349,12 +419,11 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     return () => es.close();
   }, [sid, loadScene, mergeEvents, loadRequests, loadOffers]);
 
-  // автоскролл
   useEffect(() => {
     if (stickRef.current && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [events, feedView]);
+  }, [events, feedView, showThoughts]);
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -383,20 +452,23 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     }
   };
 
-  /** «Заново»: полный откат диалога — события, отношения, память, состояния. */
   const restartDialogue = async () => {
-    if (
-      !confirm(
-        "Начать диалог заново? История сообщений сотрётся, отношения и взаимная память участников обнулятся, состояния вернутся к моменту рассадки."
-      )
-    )
-      return;
+    const ok = await confirmDialog({
+      title: "Начать сцену заново?",
+      message:
+        "История диалога сотрётся, а состояния и отношения участников вернутся к стартовому снимку сцены.",
+      confirmLabel: "Начать заново",
+      cancelLabel: "Отмена",
+      tone: "danger",
+    });
+    if (!ok) return;
     setBusy("resetFull");
     setError("");
     try {
       await apiPost(`/api/scenes/${sid}/reset`, { full: true });
       await loadScene();
       await reloadEvents();
+      await loadOffers();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -404,64 +476,79 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     }
   };
 
+  const modeChar = mode !== "director" ? charById.get(Number(mode)) ?? null : null;
+  const otherParticipants = useMemo(
+    () => (data?.participants ?? []).filter((p) => p.id !== modeChar?.id && !p.leftScene),
+    [data, modeChar]
+  );
+
+  // Автоподстановка адресата для приватных каналов (whisper / text_message)
+  useEffect(() => {
+    if (
+      (speechChannel === "whisper" || speechChannel === "text_message") &&
+      !otherParticipants.some((p) => p.name === speechTo) &&
+      otherParticipants.length > 0
+    ) {
+      setSpeechTo(otherParticipants[0].name);
+    }
+  }, [speechChannel, otherParticipants, speechTo]);
+
+  /**
+   * Отправка из главной строки ввода:
+   * - В режиме Архитектора → /inject (событие мира или мысль в голову);
+   * - В режиме Персонажа → say (вслух всем!), whisper (шёпот одному), text_message (телефон)
+   *   или thought (личная мысль через /say). Теперь речь человека ГАРАНТИРОВАННО слышна ИИ!
+   */
   const send = async () => {
-    const text = directorText.trim();
-    if (!text) return;
+    const text = inputText.trim();
+    if (!text || sending) return;
     setError("");
+    setSending(true);
     try {
       if (mode === "director") {
         const audience: Audience =
           directorTarget === "all" ? "all" : [Number(directorTarget)];
-        await apiPost(`/api/scenes/${sid}/inject`, { text, audience });
-      } else {
-        await apiPost(`/api/scenes/${sid}/say`, { characterId: Number(mode), text });
+        await apiPost(`/api/scenes/${sid}/inject`, {
+          text,
+          audience,
+          kind: directorTarget === "all" ? "thought" : directorKind,
+        });
+      } else if (modeChar) {
+        if (speechChannel === "thought") {
+          await apiPost(`/api/scenes/${sid}/say`, { characterId: modeChar.id, text });
+        } else if (speechChannel === "say") {
+          const args: Record<string, unknown> = { phrase: text };
+          if (speechTo) args.to = speechTo;
+          await apiPost(`/api/scenes/${sid}/act`, {
+            characterId: modeChar.id,
+            toolName: "say",
+            args,
+          });
+        } else if (speechChannel === "whisper") {
+          if (!speechTo) throw new Error("Выберите, кому шепнуть");
+          await apiPost(`/api/scenes/${sid}/act`, {
+            characterId: modeChar.id,
+            toolName: "whisper",
+            args: { to: speechTo, phrase: text },
+          });
+        } else if (speechChannel === "text_message") {
+          if (!speechTo) throw new Error("Выберите получателя сообщения");
+          await apiPost(`/api/scenes/${sid}/act`, {
+            characterId: modeChar.id,
+            toolName: "text_message",
+            args: { to: speechTo, text },
+          });
+        }
       }
-      setDirectorText("");
+      setInputText("");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSending(false);
     }
   };
 
-  const modeChar = mode !== "director" ? charById.get(Number(mode)) ?? null : null;
-  const [products, setProducts] = useState<ShopProduct[]>([]);
-  const [garments, setGarments] = useState<Garment[]>([]);
-  /** Предметы, которыми владеет текущий персонаж (для wear_garment). */
-  const [ownedGarments, setOwnedGarments] = useState<Garment[]>([]);
-  const [hasHiddenAttrs, setHasHiddenAttrs] = useState(false);
-  const [clothingSlots, setClothingSlots] = useState<ClothingSlot[]>([]);
-  const hasClothing = clothingSlots.length > 0;
-  const [places, setPlaces] = useState<Place[]>([]);
-  /** Реестр характеристик — для выбора ключа в условиях авто-финиша. */
-  const [attrs, setAttrs] = useState<AttributeDef[]>([]);
-  /** Активные предложения сцены: выбор в respond_to_offer вместо ручного id. */
-  const [offers, setOffers] = useState<SceneOffer[]>([]);
-
-  useEffect(() => {
-    api<ShopProduct[]>("/api/products").then(setProducts).catch(() => {});
-    api<Garment[]>("/api/garments").then(setGarments).catch(() => {});
-    api<AttributeDef[]>("/api/attributes")
-      .then((list) => {
-        setAttrs(list);
-        setHasHiddenAttrs(list.some((a) => a.visibility === "hidden"));
-      })
-      .catch(() => {});
-    api<ClothingSlot[]>("/api/clothing-slots").then(setClothingSlots).catch(() => {});
-    api<Place[]>("/api/places").then(setPlaces).catch(() => {});
-    loadOffers();
-  }, [loadOffers]);
-
-  // Личный гардероб текущего персонажа: варианты для wear_garment.
-  useEffect(() => {
-    if (mode === "director") {
-      setOwnedGarments([]);
-      return;
-    }
-    api<{ owned: Garment[] }>(`/api/characters/${mode}/wardrobe`)
-      .then((w) => setOwnedGarments(w.owned ?? []))
-      .catch(() => setOwnedGarments([]));
-  }, [mode]);
   const placeOptions = placeOptionsOf(places);
-  // Сохранённое место вне реестра показываем отдельным вариантом, чтобы не терять значение.
   const settingsPlaceOptions =
     settingsForm.place && !placeOptions.some((o) => o.value === settingsForm.place)
       ? [
@@ -469,19 +556,17 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
           { value: settingsForm.place, label: `${settingsForm.place} (нет в реестре)` },
         ]
       : placeOptions;
-  /** Инструменты для условий авто-финиша (выбор по имени из реестра тулов). */
   const toolOptions = tools.map((t) => ({
     value: t.name,
     label: t.title ? `${t.title} · ${t.name}` : t.name,
   }));
 
-  // Ассортимент магазина: товары + продаваемая одежда (зеркалит движок).
   const shopItems = [
     ...products.map((p) => ({ name: p.name, emoji: p.emoji, price: p.price })),
     ...garments.filter((g) => g.price > 0).map((g) => ({ name: g.name, emoji: g.emoji, price: g.price })),
   ];
 
-  // Псевдотулы магазина: доступны всем, в БД не хранятся (исполняет движок).
+  // Виртуальные тулы для модалки действий и быстрых чипов
   const shopPseudoTools: Tool[] =
     shopItems.length > 0
       ? [
@@ -489,7 +574,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
             id: -1,
             name: "shop_browse",
             title: "Заглянуть в магазин",
-            description: "Посмотреть ассортимент и цены. Бесплатно.",
+            description: "Посмотреть ассортимент и цены. Бесплатно (ход не сгорает).",
             parametersSchema: { type: "object", properties: {} },
             audience: "self",
             targetParam: null,
@@ -505,8 +590,8 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
           {
             id: -2,
             name: "shop_buy",
-            title: "Купить в магазине",
-            description: `Купить товар по названию (деньги спишутся). Подарок — укажи получателя. В наличии: ${shopItems
+            title: "Купить / подарить",
+            description: `Купить товар или сделать подарок. В наличии: ${shopItems
               .slice(0, 12)
               .map((p) => `${p.name} ($${p.price})`)
               .join(", ")}`,
@@ -532,7 +617,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
         ]
       : [];
 
-  // Виртуальные тулы движка: выдаются всем, когда в мире есть скрытое/одежда.
   const virtualPseudoTools: Tool[] = [];
   if (hasHiddenAttrs) {
     virtualPseudoTools.push({
@@ -540,11 +624,11 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
       name: "reveal_attribute",
       title: "Заявить о характеристике",
       description:
-        "Сообщить о своей характеристике вслух — можно правду, приукрасить или соврать. Слушатели запомнят «со слов», а при личной проверке ложь вскроется.",
+        "Сообщить о своей скрытой характеристике — правду или блеф. При проверке ложь вскроется.",
       parametersSchema: {
         type: "object",
         properties: {
-          attribute: { type: "string", description: "Характеристика (напр. Достоинство)" },
+          attribute: { type: "string", description: "Характеристика" },
           value: { type: "string", description: "Заявленное значение" },
           to: { type: "string", description: "Кому говоришь (пусто = все)" },
         },
@@ -568,11 +652,10 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
         id: -4,
         name: "undress",
         title: "Снять одежду",
-        description:
-          "Снять предмет со слота (top/bottom/underwear). Порядок слоёв и место сцены имеют значение; снятое остаётся при тебе.",
+        description: "Снять предмет со слота (зависит от места и слоёв).",
         parametersSchema: {
           type: "object",
-          properties: { slot: { type: "string", description: "Слот: top, bottom или underwear" } },
+          properties: { slot: { type: "string", description: "Слот одежды" } },
           required: ["slot"],
         },
         audience: "all",
@@ -589,11 +672,11 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
       {
         id: -5,
         name: "wear",
-        title: "Надеть одежду",
-        description: "Надеть обратно ранее снятое (по слоту).",
+        title: "Надеть обратно",
+        description: "Надеть ранее снятый предмет обратно.",
         parametersSchema: {
           type: "object",
-          properties: { slot: { type: "string", description: "Слот: top, bottom или underwear" } },
+          properties: { slot: { type: "string", description: "Слот одежды" } },
           required: ["slot"],
         },
         audience: "all",
@@ -609,15 +692,14 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
       }
     );
   }
-
   if (places.length > 0) {
     const placeList = places.map((p) => `«${p.name}»`).join(", ");
     virtualPseudoTools.push(
       {
         id: -6,
         name: "go_to",
-        title: "Отправиться в место",
-        description: `Сменить место сцены — все продолжат в новой локации. Доступно: ${placeList}.`,
+        title: "Перейти в место",
+        description: `Сменить локацию сцены. Доступно: ${placeList}.`,
         parametersSchema: {
           type: "object",
           properties: { place: { type: "string", description: "Название места" } },
@@ -638,7 +720,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
         id: -7,
         name: "invite",
         title: "Пригласить в место",
-        description: `Пригласить персонажа в место (лично ему). Поедет — решит он сам, своим «Отправиться». Доступно: ${placeList}.`,
+        description: `Лично пригласить персонажа перейти в другое место. Доступно: ${placeList}.`,
         parametersSchema: {
           type: "object",
           properties: {
@@ -662,22 +744,19 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     );
   }
 
-  // Ответ на предложение: виден только тому, кому действительно предложили
-  // (как у агентов в движке) — и предлагает выбор из живых предложений.
   const myPendingOffers = offers.filter((o) => o.toId === modeChar?.id);
   if (myPendingOffers.length > 0) {
     virtualPseudoTools.push({
       id: -8,
       name: "respond_to_offer",
       title: "Ответить на предложение",
-      description:
-        "Принять (accept) или отклонить (decline) адресованное вам предложение — с ответными словами или без.",
+      description: "Принять или отклонить входящее предложение.",
       parametersSchema: {
         type: "object",
         properties: {
-          offer: { type: "string", description: "id предложения, напр. 3" },
+          offer: { type: "string", description: "id предложения" },
           decision: { type: "string", description: "accept или decline" },
-          words: { type: "string", description: "Что сказать при ответе (необязательно)" },
+          words: { type: "string", description: "Что сказать (необязательно)" },
         },
         required: ["offer", "decision"],
       },
@@ -694,14 +773,13 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     });
   }
 
-  // Стоп-инструменты агентов: выдаются, когда в сцене включены allowAgentStops.
   if (data?.scene.config.allowAgentStops ?? true) {
     virtualPseudoTools.push(
       {
         id: -9,
         name: "leave_scene",
         title: "Уйти из сцены",
-        description: "Покинуть сцену: персонаж больше не участвует в ротации ходов.",
+        description: "Покинуть сцену навсегда.",
         parametersSchema: { type: "object", properties: {} },
         audience: "all",
         targetParam: null,
@@ -717,9 +795,8 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
       {
         id: -10,
         name: "block_character",
-        title: "Заблокировать персонажа",
-        description:
-          "Разорвать всякий контакт с участником: он больше не сможет действовать на вас и обращаться к вам.",
+        title: "Заблокировать",
+        description: "Разорвать всякий контакт с участником.",
         parametersSchema: {
           type: "object",
           properties: { target: { type: "string", description: "Имя участника" } },
@@ -739,21 +816,18 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     );
   }
 
-  // Общение — только тулами: свободный текст модели это мысли, их слышит только Архитектор.
   if ((data?.participants.length ?? 0) > 1) {
     virtualPseudoTools.push(
       {
         id: -11,
         name: "say",
         title: "Сказать вслух",
-        description:
-          "Сказать фразу вслух — услышат все в сцене (или один, если указать «кому»). " +
-          "Обычный текст без тула — внутренние мысли, его никто не слышит.",
+        description: "Сказать вслух — слышат ВСЕ в сцене.",
         parametersSchema: {
           type: "object",
           properties: {
-            phrase: { type: "string", description: "Что сказать (коротко, по-человечески)" },
-            to: { type: "string", description: "Кому сказать (необязательно: пусто = всем вслух)" },
+            phrase: { type: "string", description: "Что сказать" },
+            to: { type: "string", description: "К кому обращаешься (необязательно)" },
           },
           required: ["phrase"],
         },
@@ -769,23 +843,45 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
         createdAt: "",
       },
       {
-        id: -12,
-        name: "text_message",
-        title: "Написать в переписку",
-        description:
-          "Сообщение в переписке (телефон/мессенджер) — увидит только получатель. " +
-          "Для общения на расстоянии: сайт знакомств, переписка между встречами.",
+        id: -15,
+        name: "whisper",
+        title: "Шепнуть на ухо",
+        description: "Сказать наедине/шёпотом — слышит только адресат.",
         parametersSchema: {
           type: "object",
           properties: {
-            text: { type: "string", description: "Текст сообщения (коротко)" },
+            to: { type: "string", description: "Кому шепнуть" },
+            phrase: { type: "string", description: "Что шепнуть" },
+          },
+          required: ["to", "phrase"],
+        },
+        audience: "target",
+        targetParam: "to",
+        observationTemplate: "🤫 {name} шепчет {to}: «…»",
+        effects: [],
+        cost: 0,
+        origin: "manual",
+        createdBy: null,
+        trainsSkill: "",
+        outcomes: [],
+        createdAt: "",
+      },
+      {
+        id: -12,
+        name: "text_message",
+        title: "Написать в телефон",
+        description: "Личное сообщение в мессенджер — видит только получатель.",
+        parametersSchema: {
+          type: "object",
+          properties: {
+            text: { type: "string", description: "Текст сообщения" },
             to: { type: "string", description: "Имя получателя" },
           },
           required: ["text", "to"],
         },
         audience: "target",
         targetParam: "to",
-        observationTemplate: "{name} пишет {to}: «…»",
+        observationTemplate: "📱 {name} пишет {to}: «…»",
         effects: [],
         cost: 0,
         origin: "manual",
@@ -797,15 +893,13 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     );
   }
 
-  // Гардероб: виртуальные тулы личного шкафа (как у агентов — при непустом реестре одежды).
   if (hasClothing) {
     virtualPseudoTools.push(
       {
         id: -13,
         name: "wardrobe_browse",
-        title: "Посмотреть свой гардероб",
-        description:
-          "Что надето, что лежит в шкафу и как одежда влияет на самочувствие. Только тебе.",
+        title: "Мой гардероб",
+        description: "Посмотреть свой шкаф (бесплатно, ход не сгорает).",
         parametersSchema: { type: "object", properties: {} },
         audience: "self",
         targetParam: null,
@@ -821,15 +915,11 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
       {
         id: -14,
         name: "wear_garment",
-        title: "Надеть предмет из шкафа",
-        description:
-          "Надеть предмет из своего гардероба (обмен с тем, что надето). " +
-          "Переодевание меняет самочувствие.",
+        title: "Переодеться из шкафа",
+        description: "Надеть предмет из своего гардероба.",
         parametersSchema: {
           type: "object",
-          properties: {
-            garment: { type: "string", description: "Название предмета из твоего гардероба" },
-          },
+          properties: { garment: { type: "string", description: "Название предмета" } },
           required: ["garment"],
         },
         audience: "all",
@@ -846,14 +936,25 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     );
   }
 
+  const charOwnTools = modeChar ? tools.filter((t) => modeChar.toolIds.includes(t.id)) : [];
   const modeTools = modeChar
-    ? [
-        ...tools.filter((t) => modeChar.toolIds.includes(t.id)),
-        ...shopPseudoTools,
-        ...virtualPseudoTools,
-      ]
+    ? [...charOwnTools, ...shopPseudoTools, ...virtualPseudoTools]
     : [];
   const selectedTool = modeTools.find((t) => t.id === actionToolId) ?? null;
+
+  /** Быстрые чипы действий над полем ввода игрока (самые частые действия + магазин/места). */
+  const quickTools = useMemo(() => {
+    if (!modeChar) return [];
+    const featured = charOwnTools.slice(0, 6);
+    const extras = [
+      shopPseudoTools.find((t) => t.name === "shop_buy"),
+      virtualPseudoTools.find((t) => t.name === "invite"),
+      virtualPseudoTools.find((t) => t.name === "go_to"),
+      virtualPseudoTools.find((t) => t.name === "undress"),
+    ].filter((t): t is Tool => Boolean(t));
+    return [...featured, ...extras];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modeChar?.id, tools, products.length, places.length, hasClothing]);
 
   const filteredTools = (() => {
     const q = actionSearch.trim().toLowerCase();
@@ -869,24 +970,17 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     setActionError("");
   };
 
-  // Esc в диалоге действий: из формы — к списку, из списка — закрыть
   useEffect(() => {
     if (!showActions) return;
     const h = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (actionToolId != null) {
-        setActionToolId(null);
-      } else {
-        closeActions();
-      }
+      if (actionToolId != null) setActionToolId(null);
+      else closeActions();
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
   }, [showActions, actionToolId]);
 
-  /** Варианты выбора для параметра вместо ручного ввода: enum схемы,
-   *  x-entity-связи с реестрами и спецслучаи виртуальных тулов — зеркалит
-   *  enum-инъекцию движка, чтобы выбор у кукловода совпадал с агентским. */
   const paramPickOptions = (
     tool: Tool,
     key: string,
@@ -898,14 +992,12 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
       value: i.name,
       label: `${i.emoji} ${i.name} — $${i.price}`,
     }));
-    // 1. Явный enum в схеме — фиксированный список значений от автора тула
     if (
       Array.isArray(prop.enum) &&
       prop.enum.length > 0 &&
       prop.enum.every((v) => typeof v === "string")
     )
       return (prop.enum as string[]).map((v) => ({ value: v, label: v }));
-    // 2. targetParam и x-entity: те же списки живых сущностей, что движок даёт агенту
     const ent = prop["x-entity"];
     if (ent === "character" || (ent == null && tool.targetParam === key))
       return charOpts.length > 0 ? charOpts : null;
@@ -915,7 +1007,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     if (ent === "slot") return clothingSlots.map((s) => ({ value: s.slot, label: s.slot }));
     if (ent === "attribute")
       return attrs.map((a) => ({ value: a.key, label: `${a.emoji} ${a.label}`, title: a.key }));
-    // 3. Виртуальные тулы движка: enum подставляется по имени тула и параметру
     if (tool.name === "respond_to_offer" && key === "offer")
       return myPendingOffers.map((o) => ({
         value: String(o.id),
@@ -945,37 +1036,39 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
   };
 
   const openAction = (toolId: number) => {
+    setShowActions(true);
     setActionToolId(toolId);
-    // Адресные параметры предзаполняем: если собеседник в сцене один — это он
     const tool = modeTools.find((t) => t.id === toolId);
-    const others = participants.filter((p) => p.id !== modeChar?.id);
+    const others = (data?.participants ?? []).filter((p) => p.id !== modeChar?.id);
     const preset: Record<string, string> = {};
-    if (tool && modeChar && others.length === 1) {
-      for (const [key, p] of Object.entries(
-        (tool.parametersSchema?.properties ?? {}) as Record<
-          string,
-          { type?: string; description?: string }
-        >
-      )) {
+    if (tool && modeChar) {
+      const props = (tool.parametersSchema?.properties ?? {}) as Record<
+        string,
+        { type?: string; description?: string; enum?: unknown[] }
+      >;
+      for (const [key, p] of Object.entries(props)) {
         if (
+          others.length === 1 &&
           (p.type === "string" || !p.type) &&
           (/^(to|who|for|target|recipient)$/i.test(key) ||
             /персонаж|получател|кому/i.test(p.description ?? ""))
         ) {
           preset[key] = others[0].name;
+        } else if (Array.isArray(p.enum) && p.enum.length > 0 && typeof p.enum[0] === "string") {
+          preset[key] = p.enum[0];
         }
       }
-    }
-    // respond_to_offer: решение по умолчанию — принять, единственное
-    // входящее предложение выбираем сразу (никаких id руками).
-    if (tool?.name === "respond_to_offer" && modeChar) {
-      const mine = offers.filter((o) => o.toId === modeChar.id);
-      if (mine.length === 1 && !preset.offer) preset.offer = String(mine[0].id);
-      if (!preset.decision) preset.decision = "accept";
+      if (tool.name === "respond_to_offer") {
+        const mine = offers.filter((o) => o.toId === modeChar.id);
+        if (mine.length === 1 && !preset.offer) preset.offer = String(mine[0].id);
+        if (!preset.decision) preset.decision = "accept";
+      }
     }
     setActionValues(preset);
     setActionError("");
-  };  const runAction = async () => {
+  };
+
+  const runAction = async () => {
     if (!selectedTool || !modeChar) return;
     setActionError("");
     const props = (selectedTool.parametersSchema?.properties ?? {}) as Record<
@@ -1018,10 +1111,10 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
         characterId: modeChar.id,
         toolName: selectedTool.name,
         args,
+        noAutoResume: keepTurnAfterAction,
       });
       setShowActions(false);
       setActionToolId(null);
-      // Предложения могли создаться/закрыться — освежим (SSE тоже подтянет).
       loadOffers();
     } catch (e) {
       setActionError(e instanceof Error ? e.message : String(e));
@@ -1034,7 +1127,9 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     setApiQuery({ characterId, turn });
     setApiLogs(null);
     try {
-      setApiLogs(await api<ApiLog[]>(`/api/scenes/${sid}/apilogs?characterId=${characterId}&turn=${turn}`));
+      setApiLogs(
+        await api<ApiLog[]>(`/api/scenes/${sid}/apilogs?characterId=${characterId}&turn=${turn}`)
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -1049,6 +1144,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
         config: {
           rulesExtra: settingsForm.rulesExtra,
           turnDelayMs: settingsForm.turnDelayMs,
+          maxTurns: settingsForm.maxTurns,
           contextEvents: settingsForm.contextEvents,
           pauseForHumans: settingsForm.pauseForHumans,
           maxApiCallsPerScene: settingsForm.maxApiCallsPerScene,
@@ -1077,7 +1173,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     }
   };
 
-  /** Красивое имя характеристики для заявок: «😊 Настроение», а не «mood». */
   const attrName = (key: string) => {
     const a = attrs.find((x) => x.key === key);
     return a ? `${a.emoji ? a.emoji + " " : ""}${a.label}` : key;
@@ -1105,15 +1200,26 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     }
   };
 
-  /** Ответ на предложение прямо из карточки в ленте: действуем от лица адресата. */
-  const respondOffer = async (offerId: number, toId: number, decision: "accept" | "decline") => {
+  const respondOffer = async (
+    offerId: number,
+    toId: number,
+    decision: "accept" | "decline",
+    words?: string
+  ) => {
     setOfferBusy(offerId);
     setError("");
     try {
+      const args: Record<string, unknown> = { offer: String(offerId), decision };
+      if (words?.trim()) args.words = words.trim();
       await apiPost(`/api/scenes/${sid}/act`, {
         characterId: toId,
         toolName: "respond_to_offer",
-        args: { offer: String(offerId), decision },
+        args,
+      });
+      setOfferWords((s) => {
+        const next = { ...s };
+        delete next[offerId];
+        return next;
       });
       await loadOffers();
     } catch (e) {
@@ -1126,26 +1232,40 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
   if (!data) {
     return (
       <div className="mx-auto max-w-6xl px-8 py-10">
-        <ErrorText>{error || "Загрузка…"}</ErrorText>
+        <ErrorText>{error || "Загрузка сцены…"}</ErrorText>
       </div>
     );
   }
 
   const { scene, participants, runtime } = data;
+  const relations = data.relations ?? [];
   const nextChar = runtime.nextCharacterId != null ? charById.get(runtime.nextCharacterId) : null;
+  const humanChar = participants.find((p) => p.isHuman) ?? null;
+  const viewerCharId = feedView === "architect" ? null : Number(feedView);
+  const isArchitectView = viewerCharId === null;
 
-  /** Лента: «Архитектор (всё)» — без фильтра (включая audience:"none" и личные мысли),
-   *  иначе — глазами выбранного персонажа (клиентский фильтр видимости). */
   const feedViewOptions = [
+    ...(humanChar
+      ? [{ value: String(humanChar.id), label: `🎮 Игрок: ${humanChar.emoji} ${humanChar.name}` }]
+      : []),
     { value: "architect", label: "👁 Архитектор (всё)" },
-    ...participants.map((p) => ({ value: String(p.id), label: `${p.emoji} ${p.name}` })),
+    ...participants
+      .filter((p) => p.id !== humanChar?.id)
+      .map((p) => ({ value: String(p.id), label: `Глазами: ${p.emoji} ${p.name}` })),
   ];
-  const shownEvents =
-    feedView === "architect"
-      ? events
-      : events.filter((ev) => visibleForCharacter(ev, Number(feedView)));
 
-  const curDelay = scene.config.turnDelayMs ?? 5000;
+  const shownEvents = events.filter((ev) => {
+    if (viewerCharId !== null) {
+      if (!visibleForCharacter(ev, viewerCharId)) return false;
+      // В режиме Игрока показываем свои мысли только если showThoughts вкл
+      if (ev.type === "speech" && !showThoughts) return false;
+      return true;
+    }
+    if (ev.type === "speech" && !showThoughts) return false;
+    return true;
+  });
+
+  const curDelay = scene.config.turnDelayMs ?? 2500;
   const delayOptions = [
     ...(!DELAY_PRESETS.includes(curDelay)
       ? [{ value: String(curDelay), label: `${delayLabel(curDelay)} (свой)` }]
@@ -1161,10 +1281,58 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
     }
   };
 
+  /**
+   * Удобный контрол лимита ходов прямо в шапке сцены:
+   * показывает текущий прогресс/лимит, позволяет на лету добавить +10/+20/+40 ходов,
+   * выбрать фиксированный лимит или включить режим «Без лимита (∞)».
+   */
+  const curMaxTurns = scene.config.maxTurns ?? 0;
+  const turnLimitReached = curMaxTurns > 0 && runtime.turn >= curMaxTurns;
+  const turnLimitCurrentLabel =
+    curMaxTurns === 0
+      ? "лимит: ∞"
+      : turnLimitReached
+        ? `лимит: ${runtime.turn}/${curMaxTurns} ⚠`
+        : `лимит: ${curMaxTurns} ход.`;
+  const turnLimitOptions = [
+    { value: `cur:${curMaxTurns}`, label: turnLimitCurrentLabel },
+    { value: `set:${runtime.turn + 10}`, label: `+10 ходов (до ${runtime.turn + 10})` },
+    { value: `set:${runtime.turn + 20}`, label: `+20 ходов (до ${runtime.turn + 20})` },
+    { value: `set:${runtime.turn + 40}`, label: `+40 ходов (до ${runtime.turn + 40})` },
+    ...[24, 48, 100]
+      .filter((n) => n > runtime.turn && n !== curMaxTurns)
+      .map((n) => ({ value: `set:${n}`, label: `Всего ${n} ходов` })),
+    ...(curMaxTurns !== 0 ? [{ value: "set:0", label: "Без лимита (∞)" }] : []),
+  ];
+
+  /** Обновляет maxTurns в конфиге сцены на лету (опционально сразу стартует сцену). */
+  const setMaxTurns = async (nextMax: number, andStart = false) => {
+    setError("");
+    if (andStart) setBusy("start");
+    try {
+      await apiPatch(`/api/scenes/${sid}`, { config: { maxTurns: nextMax } });
+      if (andStart) {
+        await apiPost(`/api/scenes/${sid}/control`, { action: "start" });
+      }
+      await loadScene();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (andStart) setBusy("");
+    }
+  };
+
+  const spentPrompt = runtime.spentPromptTokens ?? scene.spentPromptTokens ?? 0;
+  const spentCached = runtime.spentCachedTokens ?? scene.spentCachedTokens ?? 0;
+  const spentCost = runtime.spentCostUsd ?? scene.spentCostUsd ?? 0;
+  const cachePct = spentPrompt > 0 ? Math.round((spentCached / spentPrompt) * 100) : null;
+  const waitingForHuman =
+    Boolean(humanChar) && runtime.status === "paused" && scene.config.pauseForHumans;
+
   return (
     <div className="flex h-screen flex-col">
-      {/* Шапка */}
-      <header className="flex flex-wrap items-center gap-3 border-b border-line px-6 py-3">
+      {/* Шапка комнаты */}
+      <header className="relative z-20 flex flex-wrap items-center gap-2.5 border-b border-line bg-panel/70 px-5 py-3 backdrop-blur">
         <Link href="/scenes" className="text-muted transition-colors hover:text-fg">
           <ArrowLeft className="h-4 w-4" />
         </Link>
@@ -1172,25 +1340,38 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
           <div className="flex flex-wrap items-center gap-2">
             <span className="truncate font-semibold">{scene.name}</span>
             <StatusBadge status={runtime.status} />
-            <Badge>ход {runtime.turn + (runtime.status === "running" ? 1 : 0)}</Badge>
-            {runtime.status === "running" && nextChar && (
+            {scene.config.place && (
               <Badge color="accent">
-                <Zap className="h-3 w-3" /> сейчас: {nextChar.emoji} {nextChar.name}
+                <MapPin className="h-3 w-3" /> {scene.config.place}
               </Badge>
             )}
-            <Badge>
-              вызовов API: {runtime.spentApiCalls}
-              {scene.config.maxApiCallsPerScene > 0 ? ` / ${scene.config.maxApiCallsPerScene}` : ""}
-            </Badge>
-            <Badge>токенов: {runtime.spentTokens.toLocaleString("ru-RU")}</Badge>
-            <span className={`h-1.5 w-1.5 rounded-full ${connected ? "bg-ok" : "bg-err"}`} title={connected ? "SSE подключен" : "нет соединения"} />
+            <Badge>ход {runtime.turn + (runtime.status === "running" ? 1 : 0)}</Badge>
+            {runtime.status === "running" && nextChar && (
+              <Badge color="ok">
+                <Zap className="h-3 w-3" /> ходит: {nextChar.emoji} {nextChar.name}
+              </Badge>
+            )}
+            {isArchitectView && (
+              <>
+                <Badge>API: {runtime.spentApiCalls}</Badge>
+                <Badge>{runtime.spentTokens.toLocaleString("ru-RU")} ток.</Badge>
+                {cachePct != null && (
+                  <Badge color={cachePct >= 50 ? "ok" : cachePct > 0 ? "warn" : "muted"}>
+                    ⚡ кэш {cachePct}%
+                  </Badge>
+                )}
+                {spentCost > 0 && <Badge color="ok">${spentCost.toFixed(4)}</Badge>}
+              </>
+            )}
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${connected ? "bg-ok" : "bg-err"}`}
+              title={connected ? "SSE подключен" : "нет соединения"}
+            />
           </div>
         </div>
-        <div className="ml-auto flex items-center gap-2">
-          <div
-            className="w-40 shrink-0"
-            title="Пауза между ходами агентов — применяется со следующего хода, можно менять на лету"
-          >
+
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <div className="w-36 shrink-0" title="Пауза между ходами ИИ">
             <Dropdown
               size="md"
               value={String(curDelay)}
@@ -1198,23 +1379,46 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
               onChange={(v) => setDelay(Number(v))}
             />
           </div>
+          <div
+            className="w-40 shrink-0"
+            title="Ограничитель ходов сцены — можно менять на лету"
+          >
+            <Dropdown
+              size="md"
+              value={`cur:${curMaxTurns}`}
+              options={turnLimitOptions}
+              onChange={(v) => {
+                if (v.startsWith("set:")) void setMaxTurns(Number(v.slice(4)), false);
+              }}
+            />
+          </div>
           {runtime.status !== "running" && (
             <Btn
               onClick={restartDialogue}
               loading={busy === "resetFull"}
-              title="Стереть историю диалога: события, отношения, память и состояния — с чистого листа"
+              title="Начать сцену с чистого листа (состояния и стартовые отношения восстановятся)"
             >
               <RotateCcw className="h-4 w-4" /> Заново
             </Btn>
           )}
-          {(runtime.status === "idle" || runtime.status === "finished") && (
-            <Btn variant="primary" onClick={() => control("start")} loading={busy === "start"}>
-              <Play className="h-4 w-4" /> Старт
-            </Btn>
-          )}
+          {(runtime.status === "idle" || runtime.status === "finished") &&
+            (turnLimitReached ? (
+              <Btn
+                variant="primary"
+                onClick={() => setMaxTurns(runtime.turn + 20, true)}
+                loading={busy === "start"}
+                title={`Лимит ${curMaxTurns} ходов исчерпан — увеличить до ${runtime.turn + 20} и продолжить`}
+              >
+                <Play className="h-4 w-4" /> +20 ходов и Старт
+              </Btn>
+            ) : (
+              <Btn variant="primary" onClick={() => control("start")} loading={busy === "start"}>
+                <Play className="h-4 w-4" /> Старт
+              </Btn>
+            ))}
           {runtime.status === "paused" && (
             <Btn variant="primary" onClick={() => control("resume")} loading={busy === "resume"}>
-              <Play className="h-4 w-4" /> Продолжить
+              <Play className="h-4 w-4" /> {waitingForHuman ? "Передать ход ИИ" : "Продолжить"}
             </Btn>
           )}
           {runtime.status === "running" && (
@@ -1223,7 +1427,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
             </Btn>
           )}
           {(runtime.status === "paused" || runtime.status === "idle") && (
-            <Btn onClick={() => control("step")} loading={busy === "step"} title="Один ход и стоп">
+            <Btn onClick={() => control("step")} loading={busy === "step"} title="Один ход ИИ и пауза">
               <SkipForward className="h-4 w-4" /> Шаг
             </Btn>
           )}
@@ -1232,44 +1436,49 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
               <Square className="h-4 w-4" /> Стоп
             </Btn>
           )}
-          <div className="relative">
-            <IconBtn
-              variant={showRequests ? "outline" : "ghost"}
-              label="Заявки агентов на новые инструменты"
-              onClick={() => {
-                setShowRequests((v) => !v);
-                loadRequests();
-              }}
-              className={pendingCount > 0 ? "text-warn" : ""}
-            >
-              <Inbox className="h-[18px] w-[18px]" />
-            </IconBtn>
-            {pendingCount > 0 && (
-              <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-warn px-1 text-[10px] font-bold text-black">
-                {pendingCount}
-              </span>
-            )}
-          </div>
-          <IconBtn
-            variant={showScores ? "outline" : "ghost"}
-            label="Оценка участников по схемам валидации"
-            onClick={openScores}
-            className={participants.some((p) => p.validationSchemaId != null) ? "text-warn" : ""}
-          >
-            <Trophy className="h-[18px] w-[18px]" />
-          </IconBtn>
-          <IconBtn
-            variant={showSettings ? "outline" : "ghost"}
-            label="Настройки сцены"
-            onClick={() => setShowSettings((v) => !v)}
-          >
-            <Settings2 className="h-[18px] w-[18px]" />
-          </IconBtn>
+          {isArchitectView && (
+            <>
+              <div className="relative">
+                <IconBtn
+                  variant={showRequests ? "outline" : "ghost"}
+                  label="Заявки агентов на инструменты"
+                  onClick={() => {
+                    setShowRequests((v) => !v);
+                    loadRequests();
+                  }}
+                  className={pendingCount > 0 ? "text-warn" : ""}
+                >
+                  <Inbox className="h-[18px] w-[18px]" />
+                </IconBtn>
+                {pendingCount > 0 && (
+                  <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-warn px-1 text-[10px] font-bold text-black">
+                    {pendingCount}
+                  </span>
+                )}
+              </div>
+              <IconBtn
+                variant={showScores ? "outline" : "ghost"}
+                label="Оценка участников по схемам"
+                onClick={openScores}
+                className={participants.some((p) => p.validationSchemaId != null) ? "text-warn" : ""}
+              >
+                <Trophy className="h-[18px] w-[18px]" />
+              </IconBtn>
+              <IconBtn
+                variant={showSettings ? "outline" : "ghost"}
+                label="Настройки сцены"
+                onClick={() => setShowSettings((v) => !v)}
+              >
+                <Settings2 className="h-[18px] w-[18px]" />
+              </IconBtn>
+            </>
+          )}
         </div>
       </header>
 
-      {showSettings && (
-        <div className="border-b border-line bg-panel/50 px-6 py-4">
+      {/* Панель настроек (доступна в режиме Архитектора) */}
+      {showSettings && isArchitectView && (
+        <div className="max-h-[55vh] overflow-y-auto border-b border-line bg-panel/70 px-6 py-4">
           <div className="grid gap-3 lg:grid-cols-2">
             <Field label="Обстановка сцены">
               <Textarea
@@ -1278,20 +1487,12 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                 onChange={(e) => setSettingsForm({ ...settingsForm, setting: e.target.value })}
               />
             </Field>
-            <Field
-              label="Место действия"
-              hint={
-                places.length === 0
-                  ? "Сначала создайте места в разделе „Характеристики“ → „Места“"
-                  : "окружение: влияет на границы и одежду"
-              }
-            >
+            <Field label="Место действия">
               <Dropdown
                 value={settingsForm.place}
                 options={settingsPlaceOptions}
                 onChange={(v) => setSettingsForm({ ...settingsForm, place: v })}
                 disabled={places.length === 0}
-                title="Места из реестра (раздел «Характеристики»)"
               />
             </Field>
             <Field label="Дополнительные правила (всем персонажам)">
@@ -1301,56 +1502,75 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                 onChange={(e) => setSettingsForm({ ...settingsForm, rulesExtra: e.target.value })}
               />
             </Field>
-            <Field label="Пауза между ходами, мс">
-              <Input
-                type="number"
-                min={0}
-                step={100}
-                value={settingsForm.turnDelayMs}
-                onChange={(e) => setSettingsForm({ ...settingsForm, turnDelayMs: Number(e.target.value) })}
-              />
-            </Field>
-            <Field label="Событий в контексте">
-              <Input
-                type="number"
-                min={5}
-                value={settingsForm.contextEvents}
-                onChange={(e) => setSettingsForm({ ...settingsForm, contextEvents: Number(e.target.value) })}
-              />
-            </Field>
-            <label className="flex cursor-pointer items-center gap-2 self-end pb-2 text-sm">
+            <div className="grid grid-cols-3 gap-3">
+              <Field label="Пауза между ходами, мс">
+                <Input
+                  type="number"
+                  min={0}
+                  step={100}
+                  value={settingsForm.turnDelayMs}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, turnDelayMs: Number(e.target.value) })
+                  }
+                />
+              </Field>
+              <Field label="Макс. ходов (0 = ∞)">
+                <Input
+                  type="number"
+                  min={0}
+                  step={5}
+                  value={settingsForm.maxTurns}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, maxTurns: Number(e.target.value) })
+                  }
+                />
+              </Field>
+              <Field label="Событий в контексте">
+                <Input
+                  type="number"
+                  min={10}
+                  value={settingsForm.contextEvents}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, contextEvents: Number(e.target.value) })
+                  }
+                />
+              </Field>
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
               <input
                 type="checkbox"
                 checked={settingsForm.pauseForHumans}
-                onChange={(e) => setSettingsForm({ ...settingsForm, pauseForHumans: e.target.checked })}
+                onChange={(e) =>
+                  setSettingsForm({ ...settingsForm, pauseForHumans: e.target.checked })
+                }
                 className="h-4 w-4 accent-[var(--color-accent)]"
               />
               <span className="text-muted">Пауза для человека после каждого круга ИИ</span>
             </label>
-            <label className="flex cursor-pointer items-center gap-2 self-end pb-2 text-sm">
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
               <input
                 type="checkbox"
                 checked={settingsForm.allowToolRequests}
-                onChange={(e) => setSettingsForm({ ...settingsForm, allowToolRequests: e.target.checked })}
+                onChange={(e) =>
+                  setSettingsForm({ ...settingsForm, allowToolRequests: e.target.checked })
+                }
                 className="h-4 w-4 accent-[var(--color-accent)]"
               />
-              <span className="text-muted">
-                Разрешить агентам просить новые инструменты (request_tool)
-              </span>
+              <span className="text-muted">Разрешить агентам просить новые инструменты</span>
             </label>
-            <label className="flex cursor-pointer items-center gap-2 self-end pb-2 text-sm">
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
               <input
                 type="checkbox"
                 checked={settingsForm.allowAgentStops}
-                onChange={(e) => setSettingsForm({ ...settingsForm, allowAgentStops: e.target.checked })}
+                onChange={(e) =>
+                  setSettingsForm({ ...settingsForm, allowAgentStops: e.target.checked })
+                }
                 className="h-4 w-4 accent-[var(--color-accent)]"
               />
-              <span className="text-muted">
-                Стоп-инструменты агентов (уйти / заблокировать)
-              </span>
+              <span className="text-muted">Стоп-инструменты агентов (уйти / заблокировать)</span>
             </label>
 
-            <div className="sm:col-span-2">
+            <div className="lg:col-span-2">
               <label className="flex cursor-pointer items-center gap-2 text-sm">
                 <input
                   type="checkbox"
@@ -1358,29 +1578,19 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                   onChange={(e) => setFinishOn(e.target.checked)}
                   className="h-4 w-4 accent-[var(--color-accent)]"
                 />
-                <span className="text-muted">Завершать сцену по условиям</span>
+                <span className="text-muted">Завершать сцену автоматически по условиям</span>
               </label>
               {finishOn && (
                 <div className="mt-3 rounded-xl border border-line bg-black/20 p-3">
-                  <div className="mb-2 flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-medium uppercase tracking-wide text-muted">
-                      Условия завершения
-                    </span>
-                    <span className="text-[11px] text-muted/70">все условия объединяются по «И»</span>
-                  </div>
                   <div className="flex flex-col gap-2">
                     {finishConditions.map((cond, i) => {
-                      const c = cond;
-                      const cid = c.characterId;
+                      const cid = cond.characterId;
                       const charOptions = [
                         { value: "", label: "любой участник" },
                         ...participants.map((p) => ({
                           value: String(p.id),
                           label: `${p.emoji} ${p.name}`,
                         })),
-                        ...(cid != null && !participants.some((p) => p.id === cid)
-                          ? [{ value: String(cid), label: `#${cid} (не в сцене)` }]
-                          : []),
                       ];
                       return (
                         <div
@@ -1389,12 +1599,11 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                         >
                           <div className="w-44 shrink-0">
                             <Dropdown
-                              value={c.type}
-                              title="Тип условия"
+                              value={cond.type}
                               options={[
                                 { value: "toolCall", label: "вызов инструмента" },
                                 { value: "outcome", label: "исход инструмента" },
-                                { value: "state", label: "значение характеристики" },
+                                { value: "state", label: "характеристика" },
                               ]}
                               onChange={(v) =>
                                 setFinishConditions((cs) =>
@@ -1405,21 +1614,15 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                               }
                             />
                           </div>
-                          {c.type === "state" ? (
+                          {cond.type === "state" ? (
                             <>
-                              <div className="w-56 shrink-0">
+                              <div className="w-48 shrink-0">
                                 <Dropdown
-                                  value={c.key}
-                                  title="Ключ состояния персонажа"
-                                  options={[
-                                    ...attrs.map((a) => ({
-                                      value: a.key,
-                                      label: `${a.emoji} ${a.label} (${a.key})`,
-                                    })),
-                                    ...(c.key && !attrs.some((a) => a.key === c.key)
-                                      ? [{ value: c.key, label: `${c.key} (нет в реестре)` }]
-                                      : []),
-                                  ]}
+                                  value={cond.key}
+                                  options={attrs.map((a) => ({
+                                    value: a.key,
+                                    label: `${a.emoji} ${a.label}`,
+                                  }))}
                                   onChange={(v) =>
                                     setFinishConditions((cs) =>
                                       cs.map((x, j) => (j === i ? patchCondition(x, { key: v }) : x))
@@ -1429,8 +1632,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                               </div>
                               <div className="w-20 shrink-0">
                                 <Dropdown
-                                  value={c.op}
-                                  title="Сравнение"
+                                  value={cond.op}
                                   options={[
                                     { value: ">=", label: "≥" },
                                     { value: "<", label: "<" },
@@ -1445,8 +1647,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                               </div>
                               <Input
                                 type="number"
-                                value={String(c.value)}
-                                title="Значение"
+                                value={String(cond.value)}
                                 onChange={(e) =>
                                   setFinishConditions((cs) =>
                                     cs.map((x, j) =>
@@ -1459,10 +1660,9 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                             </>
                           ) : (
                             <>
-                              <div className="w-60 shrink-0">
+                              <div className="w-56 shrink-0">
                                 <Dropdown
-                                  value={c.toolName}
-                                  title="Инструмент"
+                                  value={cond.toolName}
                                   options={toolOptions}
                                   onChange={(v) =>
                                     setFinishConditions((cs) =>
@@ -1470,7 +1670,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                                         j === i
                                           ? patchCondition(
                                               x,
-                                              c.type === "outcome"
+                                              cond.type === "outcome"
                                                 ? { toolName: v, outcomeId: "" }
                                                 : { toolName: v }
                                             )
@@ -1480,40 +1680,28 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                                   }
                                 />
                               </div>
-                              {c.type === "outcome" &&
-                                (() => {
-                                  const outs =
-                                    tools.find((t) => t.name === c.toolName)?.outcomes ?? [];
-                                  return outs.length === 0 ? (
-                                    <span className="text-[11px] text-muted">
-                                      у инструмента нет исходов
-                                    </span>
-                                  ) : (
-                                    <div className="w-56 shrink-0">
-                                      <Dropdown
-                                        value={c.outcomeId}
-                                        title="Исход инструмента"
-                                        options={outs.map((o) => ({
-                                          value: o.id,
-                                          label: o.title || o.id,
-                                        }))}
-                                        onChange={(v) =>
-                                          setFinishConditions((cs) =>
-                                            cs.map((x, j) =>
-                                              j === i ? patchCondition(x, { outcomeId: v }) : x
-                                            )
-                                          )
-                                        }
-                                      />
-                                    </div>
-                                  );
-                                })()}
+                              {cond.type === "outcome" && (
+                                <div className="w-48 shrink-0">
+                                  <Dropdown
+                                    value={cond.outcomeId}
+                                    options={(
+                                      tools.find((t) => t.name === cond.toolName)?.outcomes ?? []
+                                    ).map((o) => ({ value: o.id, label: o.title || o.id }))}
+                                    onChange={(v) =>
+                                      setFinishConditions((cs) =>
+                                        cs.map((x, j) =>
+                                          j === i ? patchCondition(x, { outcomeId: v }) : x
+                                        )
+                                      )
+                                    }
+                                  />
+                                </div>
+                              )}
                             </>
                           )}
-                          <div className="w-44 shrink-0">
+                          <div className="w-40 shrink-0">
                             <Dropdown
                               value={cid != null ? String(cid) : ""}
-                              title="Кто выполняет: любой участник или конкретный"
                               options={charOptions}
                               onChange={(v) =>
                                 setFinishConditions((cs) =>
@@ -1530,8 +1718,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                           </div>
                           <button
                             type="button"
-                            className="ml-auto px-1 text-muted transition-colors hover:text-err"
-                            title="Убрать условие"
+                            className="ml-auto px-1 text-muted hover:text-err"
                             onClick={() => setFinishConditions((cs) => cs.filter((_, j) => j !== i))}
                           >
                             <X className="h-3.5 w-3.5" />
@@ -1540,9 +1727,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                       );
                     })}
                   </div>
-                  {finishConditions.length === 0 && (
-                    <p className="mt-2 text-xs text-muted">Условий нет — добавьте хотя бы одно.</p>
-                  )}
                   <div className="mt-3 flex flex-wrap items-end gap-3">
                     <Btn
                       variant="outline"
@@ -1552,11 +1736,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                     >
                       + условие
                     </Btn>
-                    <Field
-                      label="Доиграть ходов после выполнения"
-                      hint="Условия выполнились → сцена доигрывает ещё N ходов и завершается (системное событие в ленте)"
-                      className="min-w-64"
-                    >
+                    <Field label="Доиграть ходов после" className="w-44">
                       <Input
                         type="number"
                         min={0}
@@ -1570,9 +1750,9 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
               )}
             </div>
 
-            <div className="sm:col-span-2">
+            <div className="lg:col-span-2">
               <div className="mb-1.5 text-xs font-medium uppercase tracking-wide text-muted">
-                Личные цели участников (видит только сам персонаж)
+                Личные цели участников (видны только самому персонажу)
               </div>
               <div className="flex flex-col gap-2">
                 {participants.map((p) => (
@@ -1585,14 +1765,15 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                       onChange={(e) =>
                         setGoalDrafts((g) => ({ ...g, [String(p.id)]: e.target.value }))
                       }
-                      placeholder="Цель в этой сцене…"
+                      placeholder="Личная цель в этой сцене…"
                       className="text-xs"
                     />
                   </div>
                 ))}
               </div>
             </div>
-            <Field label="Лимит вызовов API (0 = нет)" hint="защита бюджета: сцена встанет на паузу">
+
+            <Field label="Лимит вызовов API (0 = нет)">
               <Input
                 type="number"
                 min={0}
@@ -1602,7 +1783,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                 }
               />
             </Field>
-            <Field label="Лимит токенов (0 = нет)" hint="prompt + completion, по данным usage">
+            <Field label="Лимит токенов (0 = нет)">
               <Input
                 type="number"
                 min={0}
@@ -1617,62 +1798,143 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
             <Btn variant="primary" onClick={saveSettings}>
               Сохранить настройки
             </Btn>
-            {settingsSaved && <span className="text-xs text-ok">сохранено — применится со следующего хода</span>}
+            {settingsSaved && (
+              <span className="text-xs text-ok">сохранено — применится со следующего хода</span>
+            )}
           </div>
         </div>
       )}
 
       <ErrorText>{error}</ErrorText>
 
-      {/* Основная область */}
+      {/* Основная область: лента + правая панель */}
       <div className="flex min-h-0 flex-1">
-        {/* Транскрипт */}
         <div className="relative flex min-w-0 flex-1 flex-col">
-          {/* Лента: чьими глазами смотрим + легенда модели общения */}
-          <div className="flex flex-wrap items-center gap-3 border-b border-line bg-panel/40 px-6 py-2">
+          {/* Верхняя панель перспективы: Игрок (без спойлеров) ↔ Архитектор (всё) */}
+          <div className="flex flex-wrap items-center gap-2.5 border-b border-line bg-panel/40 px-5 py-2">
             <div className="w-56 shrink-0">
               <Dropdown
                 size="md"
                 value={feedView}
-                onChange={setFeedView}
-                title="Чьими глазами видеть ленту: Архитектор видит всё, персонаж — только свою видимость"
+                onChange={(v) => {
+                  viewTouchedRef.current = true;
+                  setFeedView(v);
+                }}
+                title="Перспектива просмотра: Игрок (без спойлеров чужих тайн) или Архитектор (видит всё)"
                 options={feedViewOptions}
               />
             </div>
-            <span className="text-[11px] leading-relaxed text-muted">
-              💭 — мысли персонажей, их видите только вы (Архитектор); персонажи обмениваются
-              тулами say/text_message и действиями
+
+            {humanChar && (
+              <div className="flex items-center gap-1 rounded-lg border border-line bg-black/25 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    viewTouchedRef.current = true;
+                    setFeedView(String(humanChar.id));
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
+                    !isArchitectView
+                      ? "bg-accent text-white"
+                      : "text-muted hover:text-fg"
+                  }`}
+                >
+                  <Gamepad2 className="h-3.5 w-3.5" /> Режим игрока
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    viewTouchedRef.current = true;
+                    setFeedView("architect");
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
+                    isArchitectView
+                      ? "bg-warn/20 text-warn"
+                      : "text-muted hover:text-fg"
+                  }`}
+                >
+                  <Eye className="h-3.5 w-3.5" /> Архитектор
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowThoughts((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors ${
+                showThoughts
+                  ? "border-accent/40 bg-accent/10 text-fg"
+                  : "border-line bg-panel-2/40 text-muted hover:text-fg"
+              }`}
+              title="Показать или скрыть внутренние мысли 💭"
+            >
+              💭 Мысли: {showThoughts ? "вкл" : "скрыты"}
+            </button>
+
+            <span className="ml-auto hidden text-[11px] text-muted/80 xl:inline">
+              {isArchitectView
+                ? "Режим Архитектора: видны тайные цели, скрытые статы, мысли и инспектор промптов {}"
+                : "Игровой режим: вы видите и слышите только то, что знает ваш персонаж"}
             </span>
           </div>
-          <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto px-6 py-5">
-            <div className="mx-auto flex max-w-3xl flex-col gap-3">
+
+          {/* Прокручиваемая лента событий */}
+          <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto px-5 py-5">
+            <div className="mx-auto flex max-w-3xl flex-col gap-3.5">
               {scene.setting && (
-                <div className="mb-2 rounded-xl border border-line bg-panel/60 p-4 text-sm leading-relaxed text-muted">
-                  <Clapperboard className="mr-2 inline h-4 w-4 text-accent" />
+                <div className="mb-1 rounded-2xl border border-line bg-gradient-to-br from-panel/90 to-panel-2/60 p-4 text-sm leading-relaxed text-fg/85">
+                  <div className="mb-1 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-accent">
+                    <Clapperboard className="h-3.5 w-3.5" /> Обстановка сцены
+                    {scene.config.place && (
+                      <span className="ml-auto font-normal normal-case text-muted">
+                        📍 {scene.config.place}
+                      </span>
+                    )}
+                  </div>
                   {scene.setting}
-                  {scene.config.rulesExtra && (
-                    <div className="mt-2 border-t border-line pt-2 text-xs">{scene.config.rulesExtra}</div>
-                  )}
                 </div>
               )}
+
               {events.length === 0 && (
-                <p className="py-16 text-center text-sm text-muted">
-                  Событий ещё нет. Нажмите «Старт» — персонажи начнут действовать по очереди.
-                </p>
+                <div className="rounded-2xl border border-dashed border-line py-14 text-center">
+                  <p className="text-sm font-medium text-fg/90">Сцена готова к началу</p>
+                  <p className="mt-1 text-xs text-muted">
+                    {humanChar
+                      ? `Напишите первую фразу от лица ${humanChar.name} внизу или нажмите «Старт», чтобы первыми заговорили ИИ-персонажи.`
+                      : "Нажмите «Старт» в шапке — персонажи начнут действовать по очереди."}
+                  </p>
+                </div>
               )}
+
               {shownEvents.map((ev) => {
-                // Предложения и заявки — интерактивные карточки прямо в ленте:
-                // отдельное окно легко пропустить, а решение нужно здесь и сейчас.
                 const calls = ev.type === "action" ? ev.payload.calls ?? [] : [];
-                const offerCalls = calls.filter((c) => c.offered && c.offerId != null);
-                const reqCall = calls.find((c) => c.toolName === "request_tool" && c.ok);
+                const offerCalls = calls.filter(
+                  (c) =>
+                    c.offered &&
+                    c.offerId != null &&
+                    (isArchitectView ||
+                      ev.actorId === viewerCharId ||
+                      c.targetId === viewerCharId)
+                );
+                const reqCall = isArchitectView
+                  ? calls.find((c) => c.toolName === "request_tool" && c.ok)
+                  : undefined;
                 const hasPlainCalls =
                   calls.length === 0 ||
                   calls.some((c) => !c.offered && c.toolName !== "request_tool");
+
                 return (
                   <Fragment key={ev.id}>
                     {hasPlainCalls && (
-                      <EventRow ev={ev} charById={charById} colorOf={colorOf} onOpenApi={openApi} />
+                      <EventFeedItem
+                        ev={ev}
+                        charById={charById}
+                        toolByName={toolByName}
+                        attrByKey={attrByKey}
+                        colorOf={colorOf}
+                        viewerCharId={viewerCharId}
+                        onOpenApi={openApi}
+                      />
                     )}
                     {offerCalls.map((c, i) => {
                       const live = offers.find((o) => o.id === c.offerId) ?? null;
@@ -1680,11 +1942,14 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                       const to = live
                         ? charById.get(live.toId) ?? null
                         : charById.get(c.targetId ?? -1) ?? null;
+                      const canRespond =
+                        Boolean(live) && (isArchitectView || live?.toId === viewerCharId);
                       return (
                         <OfferCard
                           key={`offer-${ev.id}-${i}`}
                           live={live}
-                          title={live?.toolTitle ?? c.toolName}
+                          canRespond={canRespond}
+                          title={live?.toolTitle ?? toolByName.get(c.toolName)?.title ?? c.toolName}
                           fromName={live?.fromName ?? from?.name ?? "?"}
                           fromEmoji={live?.fromEmoji ?? from?.emoji ?? "❓"}
                           toName={live?.toName ?? to?.name ?? "?"}
@@ -1692,7 +1957,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                           offerId={c.offerId!}
                           args={c.args}
                           busy={offerBusy === c.offerId}
-                          onRespond={respondOffer}
+                          onRespond={(oid, tid, dec) => respondOffer(oid, tid, dec)}
                         />
                       );
                     })}
@@ -1701,7 +1966,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                         const draftName =
                           typeof reqCall.args?.name === "string" ? reqCall.args.name : "";
                         const actor = charById.get(ev.actorId ?? -1) ?? null;
-                        // Заявка могла быть решена в панели или уже закрыта — ищем живую.
                         const req =
                           requests?.find(
                             (r) =>
@@ -1719,8 +1983,8 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                             reason={req?.reason ?? String(reqCall.args?.reason ?? "")}
                             busy={requestBusy}
                             reasons={requestReasons}
-                            onReason={(id, v) =>
-                              setRequestReasons((s) => ({ ...s, [id]: v }))
+                            onReason={(rid, v) =>
+                              setRequestReasons((s) => ({ ...s, [rid]: v }))
                             }
                             onDecide={decide}
                           />
@@ -1735,172 +1999,322 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
           {newCount > 0 && (
             <button
               onClick={jumpDown}
-              className="absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full border border-accent/40 bg-accent/20 px-4 py-1.5 text-xs text-fg shadow-lg backdrop-blur"
+              className="absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full border border-accent/40 bg-accent/25 px-4 py-1.5 text-xs text-fg shadow-lg backdrop-blur"
             >
               <ArrowDown className="h-3.5 w-3.5" /> {newCount} новых событий
             </button>
           )}
         </div>
 
-        {/* Правая колонка */}
-        <aside className="hidden w-72 shrink-0 flex-col gap-3 overflow-y-auto border-l border-line p-4 lg:flex">
-          <div className="text-xs font-semibold uppercase tracking-wide text-muted">Участники</div>
-          {participants.map((p) => {
-            const isNext = runtime.status === "running" && runtime.nextCharacterId === p.id;
-            return (
-              <Card
-                key={p.id}
-                className={`p-3 ${isNext ? "border-ok/50 shadow-[0_0_16px_rgba(52,211,153,0.08)]" : ""}`}
-              >
-                <div className="flex items-center gap-2.5">
-                  <span className={`flex h-9 w-9 items-center justify-center rounded-full border border-line bg-panel-2 text-lg ${colorOf(p.id)}`}>
-                    {p.emoji}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 truncate text-sm font-medium">
-                      {p.name}
-                      {p.isHuman && <Badge color="warn">вы</Badge>}
-                      {p.goal && (
-                        <span title={`Цель: ${p.goal}`} className="cursor-help">
-                          <Target className="h-3.5 w-3.5 text-accent/80" />
-                        </span>
-                      )}
-                      {isNext && <span className="pulse-dot h-1.5 w-1.5 rounded-full bg-ok" />}
-                    </div>
-                    <div className="truncate text-[11px] text-muted">
-                      {p.isHuman ? "управляется вами" : `${p.model || "?"} · ${p.providerName}`}
-                    </div>
-                  </div>
-                </div>
-                {p.goal && (
-                  <p className="mt-1.5 line-clamp-2 rounded-md border border-accent/20 bg-accent/5 px-2 py-1 text-[11px] leading-relaxed text-muted" title={p.goal}>
-                    🎯 {p.goal}
-                  </p>
-                )}
-                {Object.keys(p.state).length > 0 && (
-                  <details className="mt-2">
-                    <summary className="cursor-pointer text-[11px] text-muted hover:text-fg">
-                      состояние
-                    </summary>
-                    <pre className="mt-1 max-h-48 overflow-auto rounded-lg bg-black/30 p-2 font-mono text-[10px] leading-relaxed text-muted">
-                      {JSON.stringify(p.state, null, 2)}
-                    </pre>
-                  </details>
-                )}
-              </Card>
-            );
-          })}
-        </aside>
+        {/* Правая панель участников */}
+        <ParticipantSidebar
+          participants={participants}
+          relations={relations}
+          attrs={attrs}
+          place={scene.config.place ?? ""}
+          nextCharacterId={runtime.nextCharacterId}
+          isRunning={runtime.status === "running"}
+          viewerCharId={viewerCharId}
+          colorOf={colorOf}
+        />
       </div>
 
-      {/* Ввод: Архитектор или персонаж */}
-      <footer className="border-t border-line bg-panel/60 px-6 py-3">
-        <div className="mx-auto max-w-3xl">
-          {/* Тоггл «кто говорит» */}
-          <div className="mb-2 flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                modeTouchedRef.current = true;
-                setMode("director");
-                setShowActions(false);
-              }}
-              className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors ${
-                mode === "director"
-                  ? "border-warn/50 bg-warn/15 text-warn"
-                  : "border-line bg-panel-2/50 text-muted hover:text-fg"
-              }`}
-            >
-              <Megaphone className="h-3 w-3" /> Архитектор
-            </button>
-            {participants.map((p) => (
+      {/* Нижняя панель ввода и управления ходом игрока */}
+      <footer className="border-t border-line bg-panel/80 px-5 py-3 backdrop-blur">
+        <div className="mx-auto max-w-3xl space-y-2">
+          {/* Входящие предложения прямо для текущего персонажа */}
+          {modeChar && myPendingOffers.length > 0 && (
+            <div className="space-y-1.5">
+              {myPendingOffers.map((o) => (
+                <div
+                  key={o.id}
+                  className="flex flex-wrap items-center gap-2 rounded-xl border border-warn/50 bg-warn/10 px-3.5 py-2 text-xs"
+                >
+                  <span className="font-medium text-warn">
+                    💍 {o.fromEmoji} {o.fromName} предлагает: «{o.toolTitle}»
+                  </span>
+                  <Input
+                    value={offerWords[o.id] ?? ""}
+                    onChange={(e) =>
+                      setOfferWords((w) => ({ ...w, [o.id]: e.target.value }))
+                    }
+                    placeholder="Короткие слова в ответ (необязательно)…"
+                    className="h-8 min-w-44 flex-1 text-xs"
+                  />
+                  <Btn
+                    variant="primary"
+                    className="h-8 px-3 text-xs"
+                    loading={offerBusy === o.id}
+                    onClick={() => respondOffer(o.id, o.toId, "accept", offerWords[o.id])}
+                  >
+                    <Check className="h-3.5 w-3.5" /> Принять
+                  </Btn>
+                  <Btn
+                    variant="danger"
+                    className="h-8 px-3 text-xs"
+                    loading={offerBusy === o.id}
+                    onClick={() => respondOffer(o.id, o.toId, "decline", offerWords[o.id])}
+                  >
+                    <X className="h-3.5 w-3.5" /> Отклонить
+                  </Btn>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Баннер «Твой ход» при pauseForHumans */}
+          {waitingForHuman && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ok/40 bg-ok/10 px-3.5 py-2 text-xs">
+              <span className="font-medium text-ok">
+                ✨ Твой ход, {humanChar?.name}! Скажи фразу или выбери действие — после этого ИИ ответят.
+              </span>
+              <Btn
+                variant="outline"
+                className="h-7 px-2.5 text-xs"
+                loading={busy === "resume"}
+                onClick={() => control("resume")}
+              >
+                <Play className="h-3 w-3" /> Передать ход ИИ
+              </Btn>
+            </div>
+          )}
+
+          {/* Строка 1: кто говорит + быстрые чипы действий */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {isArchitectView && (
               <button
-                key={p.id}
                 type="button"
                 onClick={() => {
                   modeTouchedRef.current = true;
-                  setMode(String(p.id));
+                  setMode("director");
                   setShowActions(false);
                 }}
                 className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors ${
-                  mode === String(p.id)
-                    ? "border-accent/60 bg-accent/20 text-fg"
+                  mode === "director"
+                    ? "border-warn/50 bg-warn/15 text-warn"
                     : "border-line bg-panel-2/50 text-muted hover:text-fg"
                 }`}
               >
-                <span>{p.emoji}</span>
-                {p.name}
-                {p.isHuman ? (
-                  <span className="text-[10px] text-warn">вы</span>
-                ) : (
-                  <span className="text-[10px] opacity-50">ИИ</span>
-                )}
+                <Megaphone className="h-3 w-3" /> Архитектор
               </button>
-            ))}
+            )}
+            {(isArchitectView ? participants : participants.filter((p) => p.isHuman || String(p.id) === mode)).map(
+              (p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    modeTouchedRef.current = true;
+                    setMode(String(p.id));
+                    setShowActions(false);
+                  }}
+                  className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors ${
+                    mode === String(p.id)
+                      ? "border-accent/60 bg-accent/20 text-fg"
+                      : "border-line bg-panel-2/50 text-muted hover:text-fg"
+                  }`}
+                >
+                  <span>{p.emoji}</span>
+                  {p.name}
+                  {p.isHuman && <span className="text-[10px] text-warn">вы</span>}
+                </button>
+              )
+            )}
+
+            {/* Тип личной инъекции Архитектора: мягкая мысль vs безумное желание */}
+            {mode === "director" && directorTarget !== "all" && (
+              <div className="ml-auto flex items-center gap-1 rounded-lg border border-line bg-black/30 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setDirectorKind("thought")}
+                  title="Мягкая мысль: персонаж сам решает по характеру, поддаться ей или отмахнуться"
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
+                    directorKind === "thought"
+                      ? "bg-warn/20 text-warn"
+                      : "text-muted hover:text-fg"
+                  }`}
+                >
+                  💭 Мысль
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDirectorKind("impulse")}
+                  title="Безумное желание: мощный внутренний порыв, который персонаж принимает и отыгрывает"
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
+                    directorKind === "impulse"
+                      ? "bg-rose-500/25 text-rose-200"
+                      : "text-muted hover:text-fg"
+                  }`}
+                >
+                  🔥 Желание
+                </button>
+              </div>
+            )}
+
+            {/* Канал общения для персонажа */}
+            {mode !== "director" && modeChar && (
+              <div className="ml-auto flex flex-wrap items-center gap-1 rounded-lg border border-line bg-black/30 p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: "say", label: "Вслух", icon: Volume2 },
+                    { id: "whisper", label: "Шепнуть", icon: EyeOff },
+                    { id: "text_message", label: "Телефон", icon: Smartphone },
+                    { id: "thought", label: "Мысль", icon: MessageSquare },
+                  ] as const
+                ).map(({ id: ch, label, icon: Icon }) => (
+                  <button
+                    key={ch}
+                    type="button"
+                    onClick={() => setSpeechChannel(ch)}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors ${
+                      speechChannel === ch
+                        ? ch === "whisper"
+                          ? "bg-rose-500/25 text-rose-200"
+                          : ch === "text_message"
+                            ? "bg-sky-500/25 text-sky-200"
+                            : ch === "thought"
+                              ? "bg-panel-3 text-muted"
+                              : "bg-accent text-white"
+                        : "text-muted hover:text-fg"
+                    }`}
+                  >
+                    <Icon className="h-3 w-3" /> {label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
+          {/* Строка 2: быстрые действия персонажа в 1 клик */}
+          {mode !== "director" && modeChar && quickTools.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-medium uppercase tracking-wider text-muted/60">
+                Действия:
+              </span>
+              {quickTools.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => openAction(t.id)}
+                  className="rounded-lg border border-line bg-panel-2/50 px-2.5 py-1 text-[11px] text-fg/85 transition-colors hover:border-accent/50 hover:bg-accent/10 hover:text-fg"
+                  title={t.description}
+                >
+                  {t.title || t.name}
+                  {t.requiresConsent ? " 💍" : ""}
+                  {t.cost > 0 ? ` $${t.cost}` : ""}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setShowActions(true);
+                  setActionToolId(null);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-[11px] font-medium text-accent transition-colors hover:bg-accent/20"
+              >
+                <Zap className="h-3 w-3" /> Все ({modeTools.length})
+              </button>
+            </div>
+          )}
+
+          {/* Строка 3: поле ввода + адресат + отправка */}
           <div className="flex items-center gap-2">
             {mode === "director" ? (
               <Megaphone className="h-4 w-4 shrink-0 text-warn" />
             ) : (
               <span className="shrink-0 text-lg leading-none">{modeChar?.emoji}</span>
             )}
+
+            {mode !== "director" && speechChannel !== "thought" && otherParticipants.length > 0 && (
+              <div className="w-36 shrink-0">
+                <Dropdown
+                  direction="up"
+                  value={speechTo}
+                  onChange={setSpeechTo}
+                  title={
+                    speechChannel === "say"
+                      ? "К кому обратиться (слышат всё равно все в комнате)"
+                      : "Кому адресовано лично"
+                  }
+                  options={[
+                    ...(speechChannel === "say" ? [{ value: "", label: "всем вслух" }] : []),
+                    ...otherParticipants.map((p) => ({
+                      value: p.name,
+                      label: `${p.emoji} ${p.name}`,
+                    })),
+                  ]}
+                />
+              </div>
+            )}
+
             <Input
-              value={directorText}
-              onChange={(e) => setDirectorText(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && send()}
+              value={inputText}
+              onChange={(e) => setInputText(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && send()}
               placeholder={
                 mode === "director"
-                  ? "Архитектор → сцена: событие мира или мысль персонажу…"
-                  : `Реплика от лица ${modeChar?.name ?? "персонажа"}…`
+                  ? directorTarget === "all"
+                    ? "Событие мира для всех участников сцены…"
+                    : directorKind === "impulse"
+                      ? "Описать сильное, безумное желание, которое накроет персонажа…"
+                      : "Вложить мягкую мысль в голову персонажа…"
+                  : speechChannel === "say"
+                    ? `Сказать вслух от лица ${modeChar?.name ?? "персонажа"}…`
+                    : speechChannel === "whisper"
+                      ? `Шепнуть на ухо ${speechTo || "…"} (остальные не услышат)…`
+                      : speechChannel === "text_message"
+                        ? `Написать в телефон ${speechTo || "…"}…`
+                        : `Внутренняя мысль ${modeChar?.name ?? ""} (никто не услышит)…`
               }
               className="flex-1"
             />
-            {mode === "director" ? (
-              <Dropdown
-                value={directorTarget}
-                onChange={setDirectorTarget}
-                title="Кому адресовано событие от Архитектора"
-                options={[
-                  { value: "all", label: "всем (событие мира)" },
-                  ...participants.map((p) => ({
-                    value: String(p.id),
-                    label: `одному: ${p.name} (мысль в голову)`,
-                  })),
-                ]}
-              />
-            ) : (
-              <Btn
-                variant={showActions ? "primary" : "outline"}
-                onClick={() => {
-                  setShowActions((v) => !v);
-                  setActionToolId(null);
-                }}
-                title="Вызвать инструмент вручную"
-              >
-                <Zap className="h-4 w-4" /> Действие
-              </Btn>
+
+            {mode === "director" && (
+              <div className="w-48 shrink-0">
+                <Dropdown
+                  direction="up"
+                  value={directorTarget}
+                  onChange={setDirectorTarget}
+                  options={[
+                    { value: "all", label: "всем (событие мира)" },
+                    ...participants.map((p) => ({
+                      value: String(p.id),
+                      label: `лично: ${p.name}`,
+                    })),
+                  ]}
+                />
+              </div>
             )}
-            <Btn variant={mode === "director" ? "outline" : "primary"} onClick={send}>
-              Отправить
+
+            <Btn
+              variant={mode === "director" ? "outline" : "primary"}
+              onClick={send}
+              loading={sending}
+              disabled={!inputText.trim()}
+            >
+              <Send className="h-4 w-4" />
+              {mode === "director"
+                ? "Отправить"
+                : speechChannel === "say"
+                  ? "Сказать"
+                  : speechChannel === "whisper"
+                    ? "Шепнуть"
+                    : speechChannel === "text_message"
+                      ? "Написать"
+                      : "Подумать"}
             </Btn>
           </div>
-          {mode === "director" && directorTarget !== "all" && (
-            <p className="mt-1.5 text-[11px] leading-relaxed text-muted/70">
-              Личное событие приходит персонажу как собственная мысль, без фигуры наблюдателя.
-            </p>
-          )}
         </div>
       </footer>
 
-      {/* Диалог ручных действий: поиск + сетка карточек + форма */}
+      {/* Диалог выбора и выполнения действия */}
       {showActions && mode !== "director" && modeChar && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-6 backdrop-blur-sm"
           onClick={closeActions}
         >
           <div
-            className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-2xl"
+            className="flex max-h-[84vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-line bg-panel shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center gap-2.5 border-b border-line px-5 py-3.5">
@@ -1920,17 +2334,13 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                     autoFocus
                     value={actionSearch}
                     onChange={(e) => setActionSearch(e.target.value)}
-                    placeholder={`Поиск среди ${modeTools.length} инструментов…`}
+                    placeholder={`Поиск среди ${modeTools.length} действий…`}
                     className="w-full rounded-lg border border-line bg-black/30 px-3 py-2 text-sm text-fg outline-none placeholder:text-muted/50 focus:border-accent/60"
                   />
                 </div>
                 <div className="flex-1 overflow-y-auto p-4">
                   {filteredTools.length === 0 ? (
-                    <p className="py-10 text-center text-sm text-muted">
-                      {modeTools.length === 0
-                        ? "У этого персонажа нет инструментов — назначьте их в редакторе персонажа."
-                        : "Ничего не найдено"}
-                    </p>
+                    <p className="py-10 text-center text-sm text-muted">Ничего не найдено</p>
                   ) : (
                     <div className="grid gap-2 sm:grid-cols-2">
                       {filteredTools.map((t) => (
@@ -1944,18 +2354,10 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                             <span className="truncate text-sm font-medium">
                               {t.title || t.name}
                             </span>
-                            <Badge>
-                              {t.audience === "all"
-                                ? "всем"
-                                : t.audience === "target"
-                                  ? "получателю"
-                                  : t.audience === "self"
-                                    ? "себе"
-                                    : "скрытое"}
-                            </Badge>
-                          </div>
-                          <div className="mt-0.5 truncate font-mono text-[11px] text-accent/80">
-                            {t.name}
+                            <div className="flex shrink-0 items-center gap-1">
+                              {t.requiresConsent && <Badge color="warn">согласие</Badge>}
+                              {t.cost > 0 && <Badge color="ok">${t.cost}</Badge>}
+                            </div>
                           </div>
                           {t.description && (
                             <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-muted">
@@ -1975,36 +2377,34 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                     className="mb-2 text-xs text-muted transition-colors hover:text-fg"
                     onClick={() => setActionToolId(null)}
                   >
-                    ← все инструменты
+                    ← все действия
                   </button>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold">
                       {selectedTool.title || selectedTool.name}
                     </span>
-                    <span className="font-mono text-[11px] text-accent/80">
-                      {selectedTool.name}
-                    </span>
+                    {selectedTool.requiresConsent && (
+                      <Badge color="warn">💍 требует согласия партнёра</Badge>
+                    )}
+                    {selectedTool.cost > 0 && <Badge color="ok">цена: ${selectedTool.cost}</Badge>}
                   </div>
                   {selectedTool.description && (
                     <p className="mt-1 text-xs leading-relaxed text-muted">
                       {selectedTool.description}
                     </p>
                   )}
-                  <p className="mt-1.5 text-[11px] text-muted/70">
-                    Наблюдение: {selectedTool.observationTemplate}
-                  </p>
                 </div>
                 <div className="flex-1 overflow-y-auto p-5">
                   {Object.keys(
                     (selectedTool.parametersSchema?.properties ?? {}) as Record<string, unknown>
                   ).length === 0 ? (
-                    <p className="text-sm text-muted">У инструмента нет параметров.</p>
+                    <p className="text-sm text-muted">Дополнительных параметров не требуется.</p>
                   ) : (
                     <div className="grid gap-4 sm:grid-cols-2">
                       {Object.entries(
                         (selectedTool.parametersSchema?.properties ?? {}) as Record<
                           string,
-                          { type?: string; description?: string }
+                          { type?: string; description?: string; enum?: unknown[]; "x-entity"?: string }
                         >
                       ).map(([key, p]) => {
                         const required = (
@@ -2014,7 +2414,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                         const isNum = p.type === "number";
                         const isStr = p.type === "string" || !p.type;
                         const isComplex = !isBool && !isNum && !isStr;
-                        // Эвристики-фолбэки: «получатель» и «место» по имени ключа/описанию
                         const isPlaceParam =
                           isStr && (key === "place" || /место/i.test(p.description ?? ""));
                         const isCharParam =
@@ -2022,17 +2421,20 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                           !isPlaceParam &&
                           (/^(to|who|for|target|recipient)$/i.test(key) ||
                             /персонаж|получател|кому/i.test(p.description ?? ""));
-                        // Выбор из существующих значений вместо ручного ввода:
-                        // сначала точные списки (enum/x-entity/виртуальные тулы), потом эвристики.
-                        const isDecision = selectedTool.name === "respond_to_offer" && key === "decision";
+                        const isDecision =
+                          selectedTool.name === "respond_to_offer" && key === "decision";
                         const pickOptions =
-                          (isDecision
-                            ? null
-                            : paramPickOptions(selectedTool, key, p)) ??
+                          (isDecision ? null : paramPickOptions(selectedTool, key, p)) ??
                           (isCharParam
-                            ? participants.map((pt) => ({ value: pt.name, label: `${pt.emoji} ${pt.name}` }))
+                            ? participants
+                                .filter((pt) => pt.id !== modeChar.id)
+                                .map((pt) => ({ value: pt.name, label: `${pt.emoji} ${pt.name}` }))
                             : isPlaceParam
-                              ? places.map((pl) => ({ value: pl.name, label: pl.name, title: pl.description }))
+                              ? places.map((pl) => ({
+                                  value: pl.name,
+                                  label: pl.name,
+                                  title: pl.description,
+                                }))
                               : null);
                         const curVal = actionValues[key] ?? "";
                         return (
@@ -2064,9 +2466,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                               />
                             ) : pickOptions ? (
                               pickOptions.length === 0 ? (
-                                <p className="text-xs leading-relaxed text-muted">
-                                  Нет доступных значений — выберите нечего.
-                                </p>
+                                <p className="text-xs text-muted">Нет доступных вариантов.</p>
                               ) : (
                                 <ChipChoices
                                   options={pickOptions}
@@ -2111,13 +2511,24 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                   )}
                   <ErrorText>{actionError}</ErrorText>
                 </div>
-                <div className="flex justify-end gap-2 border-t border-line px-5 py-3">
-                  <Btn variant="ghost" onClick={closeActions}>
-                    Отмена
-                  </Btn>
-                  <Btn variant="primary" onClick={runAction} loading={actionBusy}>
-                    <Zap className="h-4 w-4" /> Выполнить
-                  </Btn>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-5 py-3">
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-muted">
+                    <input
+                      type="checkbox"
+                      checked={keepTurnAfterAction}
+                      onChange={(e) => setKeepTurnAfterAction(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[var(--color-accent)]"
+                    />
+                    Оставить ход за собой (чтобы ещё сказать фразу)
+                  </label>
+                  <div className="flex gap-2">
+                    <Btn variant="ghost" onClick={closeActions}>
+                      Отмена
+                    </Btn>
+                    <Btn variant="primary" onClick={runAction} loading={actionBusy}>
+                      <Zap className="h-4 w-4" /> Выполнить
+                    </Btn>
+                  </div>
                 </div>
               </div>
             )}
@@ -2125,9 +2536,12 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
         </div>
       )}
 
-      {/* Панель оценки (скоринг по схемам валидации) */}
+      {/* Панель оценки по схемам */}
       {showScores && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setShowScores(false)}>
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/50"
+          onClick={() => setShowScores(false)}
+        >
           <div
             className="flex h-full w-[520px] max-w-[90vw] flex-col border-l border-line bg-panel"
             onClick={(e) => e.stopPropagation()}
@@ -2135,7 +2549,10 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
             <div className="flex items-center gap-2 border-b border-line px-4 py-3">
               <Trophy className="h-4 w-4 text-warn" />
               <span className="text-sm font-medium">Оценка участников</span>
-              <button className="ml-auto text-muted hover:text-fg" onClick={() => setShowScores(false)}>
+              <button
+                className="ml-auto text-muted hover:text-fg"
+                onClick={() => setShowScores(false)}
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -2143,8 +2560,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
               {!scores && <p className="text-xs text-muted">Загрузка…</p>}
               {scores && scores.length === 0 && (
                 <p className="text-xs leading-relaxed text-muted">
-                  Ни к одному участнику сцены не привязана схема валидации. Привяжите схемы при
-                  создании сцены (у каждого участника — своя).
+                  Ни к одному участнику сцены не привязана схема валидации.
                 </p>
               )}
               {scores?.map((sc) => {
@@ -2181,15 +2597,12 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                             <span className="text-muted/50">○</span>
                           )}
                           <span className="font-mono">{st.toolName}</span>
-                          {st.needed > 1 && (
-                            <span className="text-muted/60">
-                              {st.matched}/{st.needed}
-                            </span>
-                          )}
                           {st.firstMatchTurn != null && (
                             <span className="text-[10px] text-muted/50">ход {st.firstMatchTurn}</span>
                           )}
-                          <span className={`ml-auto tabular-nums ${st.earned > 0 ? "text-ok" : "text-muted/50"}`}>
+                          <span
+                            className={`ml-auto tabular-nums ${st.earned > 0 ? "text-ok" : "text-muted/50"}`}
+                          >
                             {st.earned > 0 ? `+${st.earned}` : `(${st.points})`}
                           </span>
                         </div>
@@ -2202,20 +2615,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                             </div>
                           ))}
                         </div>
-                      )}
-                      {Object.keys(sc.toolStats).length > 0 && (
-                        <details className="mt-2">
-                          <summary className="cursor-pointer text-[11px] text-muted hover:text-fg">
-                            статистика вызовов
-                          </summary>
-                          <div className="mt-1 space-y-0.5">
-                            {Object.entries(sc.toolStats).map(([t, s]) => (
-                              <div key={t} className="font-mono text-[10px] text-muted">
-                                {t}: ×{s.count} (ходы {s.firstTurn}–{s.lastTurn})
-                              </div>
-                            ))}
-                          </div>
-                        </details>
                       )}
                     </div>
                   </div>
@@ -2231,9 +2630,12 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
         </div>
       )}
 
-      {/* Панель заявок на новые инструменты */}
+      {/* Панель заявок на инструменты */}
       {showRequests && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setShowRequests(false)}>
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/50"
+          onClick={() => setShowRequests(false)}
+        >
           <div
             className="flex h-full w-[520px] max-w-[90vw] flex-col border-l border-line bg-panel"
             onClick={(e) => e.stopPropagation()}
@@ -2242,18 +2644,17 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
               <Inbox className="h-4 w-4 text-warn" />
               <span className="text-sm font-medium">Заявки на инструменты</span>
               {pendingCount > 0 && <Badge color="warn">{pendingCount} на рассмотрении</Badge>}
-              <button className="ml-auto text-muted hover:text-fg" onClick={() => setShowRequests(false)}>
+              <button
+                className="ml-auto text-muted hover:text-fg"
+                onClick={() => setShowRequests(false)}
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <div className="flex-1 overflow-y-auto p-4">
               {!requests && <p className="text-xs text-muted">Загрузка…</p>}
               {requests && requests.length === 0 && (
-                <p className="text-xs leading-relaxed text-muted">
-                  Заявок нет. Включите «Разрешить агентам просить новые инструменты» в настройках
-                  сцены — тогда у агентов появится инструмент request_tool, и они смогут предлагать
-                  новые действия, когда не найдут подходящего.
-                </p>
+                <p className="text-xs leading-relaxed text-muted">Заявок пока нет.</p>
               )}
               {requests?.map((r) => (
                 <div key={r.id} className="mb-4 rounded-xl border border-line">
@@ -2264,9 +2665,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                     {r.status === "pending" && <Badge color="warn">на рассмотрении</Badge>}
                     {r.status === "approved" && <Badge color="ok">одобрен</Badge>}
                     {r.status === "rejected" && <Badge color="err">отклонён</Badge>}
-                    <span className="ml-auto text-[10px] text-muted/60">
-                      {new Date(r.createdAt).toLocaleTimeString("ru-RU")}
-                    </span>
                   </div>
                   <div className="px-3 py-2.5 text-xs leading-relaxed">
                     {r.reason && (
@@ -2275,30 +2673,17 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                       </p>
                     )}
                     <div className="grid gap-1 text-muted">
-                      <span><span className="text-fg/70">ярлык:</span> {r.draft.title || "—"}</span>
-                      <span><span className="text-fg/70">описание:</span> {r.draft.description || "—"}</span>
-                      <span>
-                        <span className="text-fg/70">видимость:</span>{" "}
-                        {r.draft.audience === "all" ? "всем" : r.draft.audience === "target" ? `получателю (${r.draft.targetParam ?? "?"})` : r.draft.audience === "self" ? "только себе" : "скрытое"}
-                        {r.draft.cost > 0 && <span className="text-warn"> · цена ${r.draft.cost}</span>}
-                      </span>
-                      <span><span className="text-fg/70">наблюдение:</span> <span className="italic">{r.draft.observationTemplate || "—"}</span></span>
+                      <span>ярлык: {r.draft.title || "—"}</span>
+                      <span>описание: {r.draft.description || "—"}</span>
                       {r.draft.effects.length > 0 && (
                         <span>
-                          <span className="text-fg/70">эффекты:</span>{" "}
-                          {r.draft.effects.map((e) => `${e.target === "self" ? "актёр" : "получатель"}.${attrName(e.key)} ${e.op === "add" ? "+=" : "="} ${JSON.stringify(e.value)}`).join("; ")}
+                          эффекты:{" "}
+                          {r.draft.effects
+                            .map((e) => `${attrName(e.key)} ${e.op === "add" ? "+=" : "="} ${e.value}`)
+                            .join("; ")}
                         </span>
                       )}
                     </div>
-                    <details className="mt-2">
-                      <summary className="cursor-pointer text-[11px] text-muted/70 hover:text-muted">схема параметров</summary>
-                      <pre className="mt-1 max-h-40 overflow-auto rounded-lg bg-black/30 p-2 font-mono text-[10px] text-muted">
-                        {JSON.stringify(r.draft.parametersSchema, null, 2)}
-                      </pre>
-                    </details>
-                    {r.decisionReason && (
-                      <p className="mt-2 text-[11px] text-muted/80">Решение: {r.decisionReason}</p>
-                    )}
                     {r.status === "pending" && (
                       <div className="mt-3 flex flex-col gap-2">
                         <Input
@@ -2306,7 +2691,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                           onChange={(e) =>
                             setRequestReasons((s) => ({ ...s, [r.id]: e.target.value }))
                           }
-                          placeholder="Комментарий (необязательно): почему да / почему нет"
+                          placeholder="Комментарий (необязательно)"
                           className="text-xs"
                         />
                         <div className="flex gap-2">
@@ -2315,7 +2700,7 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                             onClick={() => decide(r.id, "approve")}
                             loading={requestBusy === r.id}
                           >
-                            <Check className="h-4 w-4" /> Одобрить и создать
+                            <Check className="h-4 w-4" /> Одобрить
                           </Btn>
                           <Btn
                             variant="danger"
@@ -2326,11 +2711,6 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
                             <X className="h-4 w-4" /> Отклонить
                           </Btn>
                         </div>
-                        <p className="text-[10px] leading-relaxed text-muted/60">
-                          Одобренный инструмент создаётся по черновику, назначается просителю и
-                          доступен ему уже со следующего хода. Персонаж получит уведомление от
-                          Архитектора.
-                        </p>
                       </div>
                     )}
                   </div>
@@ -2341,77 +2721,19 @@ export default function SceneRoomPage({ params }: { params: Promise<{ id: string
         </div>
       )}
 
-      {/* Инспектор промптов */}
+      {/* Инспектор промптов, KV-кэша и размышлений */}
       {apiQuery && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setApiQuery(null)}>
-          <div
-            className="flex h-full w-[560px] max-w-[90vw] flex-col border-l border-line bg-panel"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center gap-2 border-b border-line px-4 py-3">
-              <Terminal className="h-4 w-4 text-accent" />
-              <span className="text-sm font-medium">
-                Запросы к модели: {charById.get(apiQuery.characterId)?.name ?? "?"}, ход {apiQuery.turn}
-              </span>
-              <button className="ml-auto text-muted hover:text-fg" onClick={() => setApiQuery(null)}>
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-4">
-              {!apiLogs && <p className="text-xs text-muted">Загрузка…</p>}
-              {apiLogs && apiLogs.length === 0 && (
-                <p className="text-xs text-muted">Логов нет.</p>
-              )}
-              {apiLogs?.map((log) => (
-                <div key={log.id} className="mb-4 rounded-lg border border-line">
-                  <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-xs">
-                    <Badge color="accent">итерация {log.iteration + 1}</Badge>
-                    <span className="font-mono text-muted">{log.model}</span>
-                    {log.latencyMs != null && <Badge>{log.latencyMs} мс</Badge>}
-                    {log.error && <Badge color="err">ошибка</Badge>}
-                  </div>
-                  {log.error && (
-                    <p className="px-3 py-2 text-xs text-err">{log.error}</p>
-                  )}
-                  <details className="px-3 py-2" open>
-                    <summary className="cursor-pointer text-xs text-muted">запрос (messages + tools)</summary>
-                    <pre className="mt-2 max-h-72 overflow-auto rounded-lg bg-black/40 p-2 font-mono text-[10px] leading-relaxed text-muted">
-                      {(() => {
-                        try {
-                          return JSON.stringify(JSON.parse(log.requestJson), null, 2);
-                        } catch {
-                          return log.requestJson;
-                        }
-                      })()}
-                    </pre>
-                  </details>
-                  {log.responseJson && (
-                    <details className="px-3 py-2">
-                      <summary className="cursor-pointer text-xs text-muted">ответ модели (raw)</summary>
-                      <pre className="mt-2 max-h-72 overflow-auto rounded-lg bg-black/40 p-2 font-mono text-[10px] leading-relaxed text-muted">
-                        {(() => {
-                          try {
-                            return JSON.stringify(JSON.parse(log.responseJson), null, 2);
-                          } catch {
-                            return log.responseJson;
-                          }
-                        })()}
-                      </pre>
-                    </details>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
+        <ApiInspectorDrawer
+          characterName={charById.get(apiQuery.characterId)?.name ?? "?"}
+          turn={apiQuery.turn}
+          logs={apiLogs}
+          onClose={() => setApiQuery(null)}
+        />
       )}
     </div>
   );
 }
 
-// ---------- Карточки решений прямо в ленте ----------
-
-/** Класс чипа выбора (единый стиль с прежними чипами персонажей/мест). */
 const chipCls = (active: boolean) =>
   `rounded-full border px-3 py-1 text-xs transition-colors ${
     active
@@ -2419,7 +2741,6 @@ const chipCls = (active: boolean) =>
       : "border-line bg-panel-2/50 text-muted hover:text-fg"
   }`;
 
-/** Чипы выбора значения параметра: существующие сущности вместо ручного ввода. */
 function ChipChoices({
   options,
   value,
@@ -2455,12 +2776,9 @@ function ChipChoices({
   );
 }
 
-/**
- * Предложение действия (requiresConsent) в ленте: пока живо — оранжевая
- * карточка с кнопками принять/отклонить от лица адресата; решённое — приглушено.
- */
 function OfferCard({
   live,
+  canRespond,
   title,
   fromName,
   fromEmoji,
@@ -2472,6 +2790,7 @@ function OfferCard({
   onRespond,
 }: {
   live: SceneOffer | null;
+  canRespond: boolean;
   title: string;
   fromName: string;
   fromEmoji: string;
@@ -2485,23 +2804,23 @@ function OfferCard({
   return (
     <div
       className={`anim-in rounded-xl border px-4 py-3 text-sm ${
-        live ? "border-warn/40 bg-warn/5" : "border-line bg-panel/40 opacity-70"
+        live ? "border-warn/40 bg-warn/10" : "border-line bg-panel/40 opacity-70"
       }`}
     >
       <div className="flex flex-wrap items-center gap-2">
-        <span title="Предложение действия — ждёт согласия адресата">💍</span>
+        <span>💍</span>
         <span className="font-medium">
           {fromEmoji} {fromName}
         </span>
         <span className="text-muted">предлагает {toName}:</span>
-        <span className="font-medium">«{title}»</span>
-        {live ? (
+        <span className="font-medium text-fg">«{title}»</span>
+        {live && canRespond ? (
           <>
             <Btn
+              variant="primary"
               className="ml-2 h-8"
               onClick={() => onRespond(offerId, toId, "accept")}
               loading={busy}
-              title={`Согласиться за ${toName}: действие произойдёт сразу`}
             >
               <Check className="h-4 w-4" /> Принять
             </Btn>
@@ -2510,36 +2829,28 @@ function OfferCard({
               className="h-8"
               onClick={() => onRespond(offerId, toId, "decline")}
               loading={busy}
-              title={`Отказаться за ${toName}`}
             >
               <X className="h-4 w-4" /> Отклонить
             </Btn>
-            <span className="text-[11px] text-muted">ждёт ответа: {toName}</span>
           </>
+        ) : live ? (
+          <span className="text-xs text-warn">ждёт ответа {toName}</span>
         ) : (
-          <span className="text-[11px] text-muted">
-            — предложение закрыто (получен ответ или оно сгорело)
-          </span>
+          <span className="text-xs text-muted">— предложение закрыто</span>
         )}
       </div>
-      {Object.keys(args).length > 0 && (
-        <details className="mt-1.5">
-          <summary className="cursor-pointer text-[11px] text-muted/70 hover:text-muted">
-            с какими параметрами
-          </summary>
-          <pre className="mt-1 overflow-auto rounded-lg bg-black/30 p-2 font-mono text-[10px] leading-relaxed text-muted">
-            {JSON.stringify(args, null, 2)}
-          </pre>
-        </details>
+      {Object.keys(args).filter((k) => k !== "to").length > 0 && (
+        <div className="mt-1.5 text-xs text-muted">
+          {Object.entries(args)
+            .filter(([k]) => k !== "to")
+            .map(([k, v]) => `${k}: ${String(v)}`)
+            .join(" · ")}
+        </div>
       )}
     </div>
   );
 }
 
-/**
- * Заявка агента на новый инструмент в ленте: пока на рассмотрении —
- * оранжевая карточка с решением Архитектора; решённая — приглушена.
- */
 function RequestCard({
   req,
   draftName,
@@ -2569,55 +2880,21 @@ function RequestCard({
       }`}
     >
       <div className="flex flex-wrap items-center gap-2">
-        <span title="Заявка агента на новый инструмент">🛠</span>
+        <span>🛠</span>
         <span className="font-medium">
           {actorEmoji} {actorName}
         </span>
         <span className="text-muted">просит инструмент:</span>
-        <span className="font-medium">
-          «{draft?.title || draftName || "?"}»
-        </span>
-        <span className="font-mono text-[11px] text-accent/80">{draftName}</span>
-        {req ? (
-          <Badge color="warn">на рассмотрении</Badge>
-        ) : (
-          <span className="text-[11px] text-muted">— заявка решена</span>
-        )}
+        <span className="font-medium">«{draft?.title || draftName || "?"}»</span>
+        {req ? <Badge color="warn">на рассмотрении</Badge> : <span className="text-xs text-muted">— решена</span>}
       </div>
-      {reason && (
-        <p className="mt-1.5 rounded-lg border border-accent/20 bg-accent/5 px-2.5 py-1.5 text-xs leading-relaxed text-muted">
-          «{reason}»
-        </p>
-      )}
-      {draft && draft.description && (
-        <p className="mt-1.5 text-xs leading-relaxed text-muted/80">{draft.description}</p>
-      )}
-      {draft && (
-        <details className="mt-1.5">
-          <summary className="cursor-pointer text-[11px] text-muted/70 hover:text-muted">
-            черновик: параметры, видимость, эффекты
-            {draft.cost > 0 ? ` · цена $${draft.cost}` : ""}
-          </summary>
-          <pre className="mt-1 max-h-40 overflow-auto rounded-lg bg-black/30 p-2 font-mono text-[10px] leading-relaxed text-muted">
-            {JSON.stringify(
-              {
-                параметры: draft.parametersSchema,
-                видимость: draft.audience,
-                наблюдение: draft.observationTemplate,
-                эффекты: draft.effects,
-              },
-              null,
-              2
-            )}
-          </pre>
-        </details>
-      )}
+      {reason && <p className="mt-1.5 text-xs text-muted">«{reason}»</p>}
       {req && (
         <div className="mt-2.5 flex flex-col gap-2">
           <Input
             value={reasons[req.id] ?? ""}
             onChange={(e) => onReason(req.id, e.target.value)}
-            placeholder="Комментарий (необязательно): почему да / почему нет"
+            placeholder="Комментарий (необязательно)"
             className="text-xs"
           />
           <div className="flex gap-2">
@@ -2626,7 +2903,7 @@ function RequestCard({
               onClick={() => onDecide(req.id, "approve")}
               loading={busy === req.id}
             >
-              <Check className="h-4 w-4" /> Одобрить и создать
+              <Check className="h-4 w-4" /> Одобрить
             </Btn>
             <Btn
               variant="danger"
@@ -2639,154 +2916,6 @@ function RequestCard({
           </div>
         </div>
       )}
-    </div>
-  );
-}
-
-// ---------- Рендер одного события ----------
-
-function EventRow({
-  ev,
-  charById,
-  colorOf,
-  onOpenApi,
-}: {
-  ev: SimEvent;
-  charById: Map<number, Participant>;
-  colorOf: (cid: number | null) => string;
-  onOpenApi: (characterId: number, turn: number) => void;
-}) {
-  const actor = ev.actorId != null ? charById.get(ev.actorId) : null;
-  const color = colorOf(ev.actorId);
-  const audienceLabel = (a: Audience) => {
-    if (a === "all") return null;
-    if (a === "none") return "скрытое действие";
-    if (Array.isArray(a)) {
-      const names = a.map((x) => charById.get(x)?.name ?? "?").join(", ");
-      return `видно только: ${names}`;
-    }
-    return null;
-  };
-
-  if (ev.type === "system") {
-    return (
-      <div className="anim-in py-1 text-center text-[11px] leading-relaxed text-muted/70">
-        {ev.payload.message ?? ""}
-      </div>
-    );
-  }
-
-  if (ev.type === "director") {
-    // События Архитектора: всем — «событие мира», лично — «мысль в голову» (без фигуры наблюдателя).
-    const personal = Array.isArray(ev.audience);
-    const label = Array.isArray(ev.audience)
-      ? `🔒 Мысль в голову: ${ev.audience.map((x) => charById.get(x)?.name ?? "?").join(", ")}`
-      : "Событие мира";
-    return (
-      <div
-        className="anim-in rounded-xl border border-warn/30 bg-warn/5 px-4 py-2.5 text-sm"
-        title={
-          personal
-            ? "Личное событие от Архитектора: персонаж воспринимает его как собственную мысль"
-            : "Событие мира от Архитектора: знают все участники"
-        }
-      >
-        <span className="mr-2 text-xs font-medium uppercase tracking-wide text-warn">
-          {label}
-        </span>
-        <span className="text-fg/90">{ev.payload.text}</span>
-      </div>
-    );
-  }
-
-  if (ev.type === "speech") {
-    // Свободный текст модели — внутренние мысли: слышит только Архитектор,
-    // персонажи общаются тулами say/text_message (их наблюдения — в action-событиях).
-    return (
-      <div className="anim-in group flex gap-3 opacity-80">
-        <span
-          className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-dashed border-line bg-panel-2/40 text-lg ${color}`}
-        >
-          {actor?.emoji ?? "❓"}
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span className={`text-xs font-semibold ${color}`}>{actor?.name ?? "Неизвестный"}</span>
-            <span
-              className="text-[10px] text-muted/70"
-              title="Внутренняя мысль — её видите только вы (Архитектор); персонажи её не слышат"
-            >
-              💭 (мысль)
-            </span>
-            <span className="text-[10px] text-muted/50">
-              T{ev.turn} · {fmtTime(ev.createdAt)}
-            </span>
-            <button
-              className="ml-auto hidden text-[10px] text-muted/50 hover:text-accent group-hover:block"
-              onClick={() => ev.actorId && onOpenApi(ev.actorId, ev.turn)}
-              title="Показать промпты и ответ модели"
-            >
-              <Braces className="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <div className="mt-1 whitespace-pre-wrap rounded-xl rounded-tl-sm border border-dashed border-line/70 px-4 py-2 text-sm italic leading-relaxed text-muted">
-            {ev.payload.text}
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // action
-  const calls = ev.payload.calls ?? [];
-  const aud = audienceLabel(ev.audience);
-  return (
-    <div className="anim-in group flex gap-3">
-      <span className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-line bg-panel-2 text-lg ${color}`}>
-        {actor?.emoji ?? "❓"}
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <span className={`text-xs font-semibold ${color}`}>{actor?.name ?? "Неизвестный"}</span>
-          <Wrench className="h-3 w-3 text-muted" />
-          <span className="text-[10px] text-muted/50">
-            T{ev.turn} · {fmtTime(ev.createdAt)}
-          </span>
-          {aud && <span className="rounded-full border border-line px-2 py-0.5 text-[10px] text-muted">{aud}</span>}
-          <button
-            className="ml-auto hidden text-[10px] text-muted/50 hover:text-accent group-hover:block"
-            onClick={() => ev.actorId && onOpenApi(ev.actorId, ev.turn)}
-            title="Показать промпты и ответ модели"
-          >
-            <Braces className="h-3.5 w-3.5" />
-          </button>
-        </div>
-        <div className="mt-1 flex flex-col gap-1.5">
-          {calls.map((c, i) => (
-            <div
-              key={c.callId + i}
-              className={`rounded-xl border px-3.5 py-2 text-sm ${
-                c.ok ? "border-line bg-panel/60" : "border-err/40 bg-err/5"
-              }`}
-            >
-              <span className="font-mono text-xs text-accent/90">{c.toolName}</span>
-              {c.observation && (
-                <span className="ml-2 italic text-muted">*{c.observation}*</span>
-              )}
-              {!c.ok && <span className="ml-2 text-xs text-err">{c.result}</span>}
-              <details className="mt-1">
-                <summary className="cursor-pointer text-[10px] text-muted/60 hover:text-muted">
-                  подробности
-                </summary>
-                <pre className="mt-1 overflow-auto rounded-lg bg-black/30 p-2 font-mono text-[10px] leading-relaxed text-muted">
-                  {JSON.stringify(c.args, null, 2)}
-                </pre>
-                <p className="mt-1 text-[10px] leading-relaxed text-muted/80">→ {c.result}</p>
-              </details>
-            </div>
-          ))}
-        </div>
-      </div>
     </div>
   );
 }

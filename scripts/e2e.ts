@@ -24,7 +24,7 @@ async function main() {
     getCharacter,
   } = await import("../src/db/queries");
   const { getEngine } = await import("../src/lib/engine/engine");
-  const { buildMessages } = await import("../src/lib/prompt");
+  const { buildMessages, buildTurnHud } = await import("../src/lib/prompt");
 
   const db = getDb();
   wipeAll();
@@ -983,7 +983,7 @@ async function main() {
     const defs = listAttributes();
     const yanaChar = getCharacter(yana.id)!;
     const dimaChar = getCharacter(dima.id)!;
-    const dimaSees = buildSystemPrompt({
+    const dimaHud = buildTurnHud({
       character: dimaChar,
       scene: getScene(placeScene.id)!,
       participants: [yanaChar, dimaChar],
@@ -991,11 +991,20 @@ async function main() {
       turn: 1,
       attributeDefs: defs,
     });
-    assert(dimaSees.includes("Место, где вы сейчас: «дом»"), "место сцены попало в промпт");
-    assert(dimaSees.includes("Рост: 172"), "публичная характеристика другого участника видна");
-    assert(!dimaSees.includes("роза"), "скрытая характеристика (тату) не утекает в чужой промпт");
-    assert(!dimaSees.includes("tattoo"), "и её ключ тоже");
-    const yanaOwn = buildSystemPrompt({
+    const dimaSys = buildSystemPrompt({
+      character: dimaChar,
+      scene: getScene(placeScene.id)!,
+      participants: [yanaChar, dimaChar],
+      events: [],
+      turn: 1,
+      attributeDefs: defs,
+    });
+    assert(dimaHud.includes("Место сейчас: «дом»"), "место сцены попало в HUD хода");
+    assert(!dimaSys.includes("Место, где вы сейчас"), "динамическое место не ломает кэш system prompt");
+    assert(dimaHud.includes("Рост: 172"), "публичная характеристика другого участника видна в HUD");
+    assert(!dimaHud.includes("роза") && !dimaSys.includes("роза"), "скрытая характеристика (тату) не утекает в чужой промпт");
+    assert(!dimaHud.includes("tattoo") && !dimaSys.includes("tattoo"), "и её ключ тоже");
+    const yanaOwn = buildTurnHud({
       character: yanaChar,
       scene: getScene(placeScene.id)!,
       participants: [yanaChar, dimaChar],
@@ -1078,8 +1087,8 @@ async function main() {
       "relation-эффект без адресата не проходит валидацию заявки"
     );
 
-    // Промпт: своя матрица отношений
-    const dimaPrompt = buildSystemPrompt({
+    // HUD хода: своя матрица отношений (вне иммутабельного system prompt)
+    const dimaPrompt = buildTurnHud({
       character: getCharacter(dima.id)!,
       scene: getScene(relScene.id)!,
       participants: [getCharacter(yana.id)!, getCharacter(dima.id)!],
@@ -1090,7 +1099,7 @@ async function main() {
     });
     assert(!dimaPrompt.includes("Твоё отношение к другим"), "у Димы нет отношений к другим — секции нет");
     setRelation(dima.id, yana.id, 4);
-    const dimaPrompt2 = buildSystemPrompt({
+    const dimaPrompt2 = buildTurnHud({
       character: getCharacter(dima.id)!,
       scene: getScene(relScene.id)!,
       participants: [getCharacter(yana.id)!, getCharacter(dima.id)!],
@@ -1100,7 +1109,7 @@ async function main() {
       relations: listRelationsOf(dima.id),
     });
     assert(
-      dimaPrompt2.includes("Твоё отношение к другим") && dimaPrompt2.includes("Яна: 4"),
+      dimaPrompt2.includes("Твоё отношение к другим") && dimaPrompt2.includes("Яна: +4"),
       "агент видит свои чувства к другим"
     );
 
@@ -1475,7 +1484,7 @@ async function main() {
     });
 
     // До заявления Яна не знает ничего
-    const yanaBefore = buildSystemPrompt({
+    const yanaBefore = buildTurnHud({
       character: getCharacter(yana.id)!,
       scene: getScene(knowScene.id)!,
       participants: [getCharacter(yana.id)!, getCharacter(dima.id)!],
@@ -1503,7 +1512,7 @@ async function main() {
       "заявление адресовано только слушателю"
     );
 
-    const yanaClaimed = buildSystemPrompt({
+    const yanaClaimed = buildTurnHud({
       character: getCharacter(yana.id)!,
       scene: getScene(knowScene.id)!,
       participants: [getCharacter(yana.id)!, getCharacter(dima.id)!],
@@ -1539,7 +1548,7 @@ async function main() {
     const kn2 = knowledgeAbout(yana.id, dima.id);
     assert(kn2.some((k) => k.key === "endurance" && k.status === "verified" && k.value === "15"), "запись стала verified с истиной");
 
-    const yanaVerified = buildSystemPrompt({
+    const yanaVerified = buildTurnHud({
       character: getCharacter(yana.id)!,
       scene: getScene(knowScene.id)!,
       participants: [getCharacter(yana.id)!, getCharacter(dima.id)!],
@@ -1774,9 +1783,9 @@ async function main() {
     kissOnce();
     assert((getCharacter(sasha.id)!.state.skill_kiss as number) === 2, "выше максимума уровень не растёт");
 
-    // Скрытость: партнёр не видит skill_kiss, владелец видит своё число
+    // Скрытость: партнёр не видит skill_kiss, владелец видит своё число (в HUD хода)
     const participantsA = [getCharacter(sasha.id)!, getCharacter(lena.id)!];
-    const lenaPrompt = buildSystemPrompt({
+    const lenaPrompt = buildTurnHud({
       character: getCharacter(lena.id)!, scene: getScene(skillScene.id)!,
       participants: participantsA, events: [], turn: 1,
       attributeDefs: listAttrsA(), knowledge: [],
@@ -1785,7 +1794,7 @@ async function main() {
       !lenaPrompt.includes("skill_kiss") && !lenaPrompt.includes("навык «Поцелуи»"),
       "партнёр не видит уровень навыка в промпте"
     );
-    const sashaPrompt = buildSystemPrompt({
+    const sashaPrompt = buildTurnHud({
       character: getCharacter(sasha.id)!, scene: getScene(skillScene.id)!,
       participants: participantsA, events: [], turn: 1,
       attributeDefs: listAttrsA(), knowledge: [],
@@ -2069,7 +2078,9 @@ async function main() {
       resetSceneFull,
     } = await import("../src/db/queries");
 
-    // Полный сброс: события, отношения, взаимная память, состояния к снимку
+    // Полный сброс: события, отношения к снимку рассадки, взаимная память, состояния к снимку
+    const snapshotRelYD = getRelation(yana.id, dima.id);
+    const snapshotRelDY = getRelation(dima.id, yana.id);
     const rsScene = createScene({
       name: "Заново-тест",
       setting: "",
@@ -2082,8 +2093,14 @@ async function main() {
     const snapshotMood = getCharacter(dima.id)!.state.mood as number; // снимок рассадки
     updChar(dima.id, { state: { mood: snapshotMood + 5, energy: 1, money: 5 } }); // съехавшее состояние
     resetSceneFull(rsScene.id);
-    assert(getRelation(yana.id, dima.id) === 0, "«Заново» обнулило отношение Яны к Диме");
-    assert(getRelation(dima.id, yana.id) === 0, "«Заново» обнулило отношение Димы к Яне");
+    assert(
+      getRelation(yana.id, dima.id) === snapshotRelYD,
+      `«Заново» вернуло отношение Яны к Диме к снимку рассадки (${snapshotRelYD})`
+    );
+    assert(
+      getRelation(dima.id, yana.id) === snapshotRelDY,
+      `«Заново» вернуло отношение Димы к Яне к снимку рассадки (${snapshotRelDY})`
+    );
     assert(knowledgeAbout(yana.id, dima.id).length === 0, "«Заново» стёрло взаимную память");
     assert(
       (getCharacter(dima.id)!.state.mood as number) === snapshotMood,
@@ -2389,8 +2406,8 @@ async function main() {
     assert(pending.length === 1, "оффер висит у получателя");
     const offer = pending[0]!;
 
-    // Секция «Тебе предлагают» в system prompt получателя
-    const dinaPrompt = buildSystemPrompt({
+    // Секция «Тебе предлагают» в HUD получателя (не в статичном system prompt)
+    const dinaPrompt = buildTurnHud({
       character: getCharacter(dina.id)!,
       scene: getScene(oScene.id)!,
       participants: [getCharacter(ignat.id)!, getCharacter(dina.id)!],
@@ -2398,8 +2415,8 @@ async function main() {
       turn: 1,
       pendingOffers: [{ id: offer.id, toolTitle: "Поцелуй", fromName: "Игнат" }],
     });
-    assert(dinaPrompt.includes("Тебе предлагают"), "промпт получателя содержит «Тебе предлагают»");
-    assert(dinaPrompt.includes("respond_to_offer"), "промпт объясняет, чем отвечать");
+    assert(dinaPrompt.includes("ВХОДЯЩИЕ ПРЕДЛОЖЕНИЯ"), "HUD получателя содержит «ВХОДЯЩИЕ ПРЕДЛОЖЕНИЯ»");
+    assert(dinaPrompt.includes("respond_to_offer"), "HUD объясняет, чем отвечать");
 
     // Отказ: declineEffects на отношение, событие отвергнутому, статус declined
     const dec = engine.act(oScene.id, dina.id, "respond_to_offer", {
@@ -2742,8 +2759,8 @@ async function main() {
       "после фильтра блокировок реплика Бориса не видна Аркадию"
     );
 
-    // Секция блокировок в system prompt
-    const arkadyPrompt = buildSystemPrompt({
+    // Секция блокировок в HUD хода
+    const arkadyPrompt = buildTurnHud({
       character: getCharacter(arkadiy.id)!,
       scene: getScene(bl3.id)!,
       participants: [getCharacter(arkadiy.id)!, getCharacter(boris.id)!, getCharacter(vadim.id)!],
@@ -2752,8 +2769,8 @@ async function main() {
       blockedNames: ["Борис"],
     });
     assert(
-      arkadyPrompt.includes("# Блокировки") && arkadyPrompt.includes("Борис"),
-      "промпт содержит секцию блокировок с именем"
+      arkadyPrompt.includes("Блокировки:") && arkadyPrompt.includes("Борис"),
+      "HUD содержит информацию о блокировках с именем"
     );
     await engine.control(bl3.id, "stop");
   }
@@ -3385,14 +3402,30 @@ async function main() {
     assert(saidTo.ok, "say с адресатом исполнился");
     const toCall = (saidTo.event.payload.calls ?? [])[0]!;
     assert(
-      Array.isArray(toCall.audience) &&
-        (toCall.audience as number[]).length === 1 &&
-        (toCall.audience as number[])[0] === bri.id,
-      "адресный say слышит только адресата"
+      toCall.audience === "all",
+      "say с адресатом — всё равно речь вслух (слышат все в комнате)"
     );
     assert(
       toCall.observation.includes("Бриджит") && toCall.observation.includes("это для тебя"),
       "наблюдение адресного say называет адресата"
+    );
+
+    // Тихий шёпот (whisper): слышит ТОЛЬКО адресат
+    const whispered = engine.act(sayScene.id, alb.id, "whisper", {
+      to: "Бриджит",
+      phrase: "встретимся у выхода через пять минут",
+    });
+    assert(whispered.ok, "whisper исполнился (ok:true)");
+    const wCall = (whispered.event.payload.calls ?? [])[0]!;
+    assert(
+      Array.isArray(wCall.audience) &&
+        (wCall.audience as number[]).length === 1 &&
+        (wCall.audience as number[])[0] === bri.id,
+      "whisper слышит только адресат"
+    );
+    assert(
+      wCall.observation.includes("шепчет") && wCall.result.includes("Бриджит"),
+      "наблюдение whisper оформлено как шёпот адресату"
     );
 
     const badTo = engine.act(sayScene.id, alb.id, "say", { phrase: "Эй!", to: "Несуществующий" });
@@ -4011,6 +4044,274 @@ async function main() {
     assert(chainOk && flow.graph.edges[flow.graph.edges.length - 1].to === "nfin", "сценарий: линейная цепочка в финал");
     const step2scene = getScene(flow.graph.nodes[1].sceneId!)!;
     assert(step2scene.name === "Танцпол (Вечер с Викой)" || step2scene.name === "Танцпол", "сценарий: сцены шагов созданы");
+  }
+
+  // =====================================================================
+  // Блок 18: стабильность KV-cache (иммутабельный system + чанки) + пресет
+  // =====================================================================
+  {
+    const {
+      getVisibleEventsStable,
+      appendEvent,
+      listCombos,
+      listGarments,
+      listPlaces,
+      listFlows,
+      listScenes,
+      listCharacters,
+      listTools,
+    } = await import("../src/db/queries");
+    const { buildSystemPrompt } = await import("../src/lib/prompt");
+    const { validateGraph } = await import("../src/lib/flow/runner");
+    const { installWorldPreset } = await import("../src/lib/presets");
+
+    // 1. Иммутабельность system prompt между ходами при смене state/relations/place/offers
+    const cacheScene = createScene({
+      name: "Кэш-стабильность",
+      setting: "Уютная комната.",
+      config: { place: "кафе" },
+      characterIds: [yana.id, dima.id],
+    });
+    const sysTurn1 = buildSystemPrompt({
+      character: { ...getCharacter(yana.id)!, state: { money: 100, mood: 2 } },
+      scene: getScene(cacheScene.id)!,
+      participants: [getCharacter(yana.id)!, getCharacter(dima.id)!],
+      events: [],
+      turn: 1,
+      relations: [{ toId: dima.id, value: 0 }],
+      pendingOffers: [],
+    });
+    const sysTurn5 = buildSystemPrompt({
+      character: { ...getCharacter(yana.id)!, state: { money: 50, mood: 9 } },
+      scene: { ...getScene(cacheScene.id)!, config: { ...getScene(cacheScene.id)!.config, place: "отель" } },
+      participants: [getCharacter(yana.id)!, { ...getCharacter(dima.id)!, state: { money: 999 } }],
+      events: [],
+      turn: 5,
+      relations: [{ toId: dima.id, value: 8 }],
+      pendingOffers: [{ id: 99, toolTitle: "Танец", fromName: "Дима" }],
+      blockedNames: ["Дима"],
+    });
+    assert(
+      sysTurn1 === sysTurn5,
+      "system prompt побайтово идентичен между ходами (максимальный KV-cache)"
+    );
+
+    // 2. Стабильный стартовый якорь messages[1] (role: user)
+    const msgsCache = buildMessages({
+      character: getCharacter(yana.id)!,
+      scene: getScene(cacheScene.id)!,
+      participants: [getCharacter(yana.id)!, getCharacter(dima.id)!],
+      events: [],
+      turn: 1,
+    });
+    assert(
+      msgsCache.length >= 3 && msgsCache[0]!.role === "system" && msgsCache[1]!.role === "user",
+      "buildMessages начинается с system + стабильного user-якоря"
+    );
+    assert(
+      (msgsCache[1]!.content ?? "").includes("Начало сцены"),
+      "messages[1] — стабильный якорь начала сцены"
+    );
+
+    // 3. Чанковая обрезка getVisibleEventsStable не сдвигает префикс каждый ход
+    for (let i = 1; i <= 45; i++) {
+      appendEvent(db, cacheScene.id, i, "action", dima.id, "all", {
+        calls: [{ callId: `c${i}`, toolName: "say", args: { phrase: `Реплика ${i}` }, ok: true, audience: "all", observation: `Дима: «Реплика ${i}»`, result: "ok" }],
+      });
+    }
+    const w1 = getVisibleEventsStable(cacheScene.id, yana.id, 40, [], 30);
+    // Добавляем ещё 5 событий (всего 50, не превышает 40 + 30 = 70)
+    for (let i = 46; i <= 50; i++) {
+      appendEvent(db, cacheScene.id, i, "action", dima.id, "all", {
+        calls: [{ callId: `c${i}`, toolName: "say", args: { phrase: `Реплика ${i}` }, ok: true, audience: "all", observation: `Дима: «Реплика ${i}»`, result: "ok" }],
+      });
+    }
+    const w2 = getVisibleEventsStable(cacheScene.id, yana.id, 40, [], 30);
+    assert(
+      w1.events.length > 0 && w2.events.length > w1.events.length && w1.events[0]!.id === w2.events[0]!.id,
+      `чанковая обрезка сохраняет первый элемент окна (id=${w1.events[0]?.id} === ${w2.events[0]?.id}), не ломая KV-cache`
+    );
+
+    // 4. Установка флагманского пресета «Бархатная полночь» целиком
+    const installed = installWorldPreset({
+      presetId: "velvet_midnight",
+      providerId: provider.id,
+      model: "mock-actor",
+      humanPlays: true,
+    });
+    assert(installed.presetId === "velvet_midnight", "пресет velvet_midnight установлен");
+    assert(listCharacters().length === 4, `в пресете 4 персонажа (${listCharacters().length})`);
+    assert(listPlaces().length === 5, `в пресете 5 мест (${listPlaces().length})`);
+    assert(listGarments().length >= 12, `в пресете богатый гардероб (${listGarments().length})`);
+    assert(listTools().length >= 10, `в пресете >= 10 инструментов (${listTools().length})`);
+    assert(listCombos().length === 3, `в пресете 3 комбо (${listCombos().length})`);
+    assert(listScenes().length === 3, `в пресете 3 сцены-акта (${listScenes().length})`);
+    const presetFlows = listFlows();
+    assert(presetFlows.length === 1, "в пресете создан 1 ветвящийся флоу");
+    const flowErrs = validateGraph(presetFlows[0]!.graph);
+    assert(flowErrs.length === 0, `граф флоу пресета полностью валиден (${flowErrs.join("; ")})`);
+    assert(
+      listCharacters().some((c) => c.name === "Артём" && c.isHuman),
+      "Артём создан с флагом isHuman при humanPlays=true"
+    );
+  }
+
+  // =====================================================================
+  // Блок 19: скрытое снятие белья под платьем/юбкой, «Желание» vs «Мысль», лимит ходов
+  // =====================================================================
+  {
+    const {
+      listCharacters,
+      listScenes,
+      getCharacter: getChar19,
+      updateCharacter: updChar19,
+      updateScene: updScene19,
+      knowledgeAbout: knAbout19,
+      getVisibleEvents: vis19,
+      listSceneEvents: evs19,
+    } = await import("../src/db/queries");
+    const { UNDRESS_TOOL_NAME } = await import("../src/lib/types");
+
+    // Работаем поверх уже установленного пресета «Бархатная полночь»!
+    const allChars19 = listCharacters();
+    const eva19 = allChars19.find((c) => c.name === "Ева")!;
+    const nika19 = allChars19.find((c) => c.name === "Ника")!;
+    const artem19 = allChars19.find((c) => c.name === "Артём")!;
+    const act1Scene19 = listScenes().find((s) => s.name.includes("Акт 1"))!;
+
+    // 1. Ева в «Чёрном шёлковом платье» на публичном «Балконе над обрывом» может незаметно снять бельё
+    updScene19(act1Scene19.id, { config: { place: "Балкон над обрывом" } });
+    const evaConcealed = engine.act(
+      act1Scene19.id,
+      eva19.id,
+      UNDRESS_TOOL_NAME,
+      { slot: "underwear" },
+      { noAutoResume: true }
+    );
+    assert(evaConcealed.ok, `Ева сняла бельё под платьем на балконе (${evaConcealed.result})`);
+    const evaCall = (evaConcealed.event.payload.calls ?? [])[0]!;
+    assert(
+      evaCall.audience === "none" && evaCall.observation.includes("незаметно снимает под одеждой"),
+      "скрытое снятие под платьем видно только самой героине (audience: none)"
+    );
+    assert(
+      (getChar19(eva19.id)!.state.worn_underwear as string) === "",
+      "слот underwear у Евы опустел"
+    );
+    // Скрытый secret_mark (coveredBy top/underwear) не должен раскрыться Артёму, пока платье надето
+    assert(
+      !knAbout19(artem19.id, eva19.id).some((k) => k.key === "secret_mark" && k.status === "verified"),
+      "скрытая характеристика под платьем не раскрыта окружающим"
+    );
+    // Защита от публичного обнажения: теперь снять само платье на балконе БЕЗ белья нельзя!
+    const evaPublicNude = engine.act(
+      act1Scene19.id,
+      eva19.id,
+      UNDRESS_TOOL_NAME,
+      { slot: "top" },
+      { noAutoResume: true }
+    );
+    assert(
+      !evaPublicNude.ok && evaPublicNude.result.includes("полностью обнажаться"),
+      `снятие платья без белья на публичном балконе заблокировано (${evaPublicNude.result})`
+    );
+    // А в приватном «Люксе «Соларис»» снять платье без белья можно!
+    updScene19(act1Scene19.id, { config: { place: "Люкс «Соларис»" } });
+    const evaPrivateNude = engine.act(
+      act1Scene19.id,
+      eva19.id,
+      UNDRESS_TOOL_NAME,
+      { slot: "top" },
+      { noAutoResume: true }
+    );
+    assert(evaPrivateNude.ok, "в приватном люксе платье снимается и без белья");
+
+    // 2. Ника в «Юбке с высоким разрезом» на террасе тоже может незаметно снять бельё под юбкой
+    updScene19(act1Scene19.id, { config: { place: "Терраса у бассейна" } });
+    const nikaConcealed = engine.act(
+      act1Scene19.id,
+      nika19.id,
+      UNDRESS_TOOL_NAME,
+      { slot: "underwear" },
+      { noAutoResume: true }
+    );
+    assert(nikaConcealed.ok, `Ника сняла бельё под юбкой на террасе (${nikaConcealed.result})`);
+    assert(
+      ((nikaConcealed.event.payload.calls ?? [])[0]?.audience ?? "") === "none",
+      "снятие белья под юбкой — скрытое (audience: none)"
+    );
+    // А Артём в брюках-чиносах снять бельё на террасе НЕ может
+    const artemBlocked = engine.act(
+      act1Scene19.id,
+      artem19.id,
+      UNDRESS_TOOL_NAME,
+      { slot: "underwear" },
+      { noAutoResume: true }
+    );
+    assert(!artemBlocked.ok, "в брюках снять бельё на террасе нельзя");
+
+    // 3. Инъекция «Мысль» vs «Желание» (impulse)
+    engine.inject(act1Scene19.id, "просто фоновая мысль", [nika19.id], "thought");
+    engine.inject(act1Scene19.id, "подойти вплотную и прошептать провокацию", [nika19.id], "impulse");
+    const nikaEvs = vis19(act1Scene19.id, nika19.id, 100);
+    const nikaMsgs = buildMessages({
+      character: getChar19(nika19.id)!,
+      scene: getScene(act1Scene19.id)!,
+      participants: allChars19,
+      events: nikaEvs,
+      turn: 10,
+    });
+    const nikaMsgsText = nikaMsgs.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+    const nikaHud = buildTurnHud({
+      character: getChar19(nika19.id)!,
+      scene: getScene(act1Scene19.id)!,
+      participants: allChars19,
+      events: nikaEvs,
+      turn: 10,
+    });
+    assert(
+      nikaMsgsText.includes("[Тебе в голову пришла мысль]: просто фоновая мысль"),
+      "обычная мысль рендерится как [Тебе в голову пришла мысль]"
+    );
+    assert(
+      nikaMsgsText.includes("[Тебя накрыло непреодолимое желание]: подойти вплотную"),
+      "желание рендерится как [Тебя накрыло непреодолимое желание]"
+    );
+    assert(
+      nikaHud.includes("СЕЙЧАС ТЕБЯ ОХВАТИЛО СИЛЬНОЕ, НЕПРЕОДОЛИМОЕ ЖЕЛАНИЕ") &&
+        nikaHud.includes("подойти вплотную") &&
+        !nikaHud.includes("просто фоновая мысль"),
+      "свежее желание дублируется в HUD хода, а обычная мысль — нет"
+    );
+
+    // 4. Защита от 1-ходового рестарта при достигнутом maxTurns + системное сообщение
+    updChar19(artem19.id, { isHuman: false });
+    const limScene = createScene({
+      name: "Лимит-ходов-тест",
+      setting: "",
+      config: { turnDelayMs: 10, maxTurns: 1 },
+      characterIds: [eva19.id, nika19.id],
+    });
+    await engine.control(limScene.id, "start");
+    const dl19 = Date.now() + 10000;
+    while (Date.now() < dl19 && getScene(limScene.id)!.status === "running") {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert(getScene(limScene.id)!.status === "finished", "сцена завершилась на maxTurns=1");
+    assert(
+      evs19(limScene.id).some((e) => e.type === "system" && (e.payload.message ?? "").includes("Достигнут лимит ходов")),
+      "в ленту записано системное уведомление о лимите ходов"
+    );
+    let restartErr = "";
+    try {
+      await engine.control(limScene.id, "start");
+    } catch (e) {
+      restartErr = e instanceof Error ? e.message : String(e);
+    }
+    assert(
+      restartErr.includes("Достигнут лимит ходов"),
+      `повторный start при исчерпанном maxTurns просит увеличить лимит (${restartErr})`
+    );
   }
 
   console.log("\nE2E: все проверки пройдены ✅");

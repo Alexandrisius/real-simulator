@@ -139,8 +139,10 @@ export const RESPOND_TOOL_NAME = "respond_to_offer";
 export const LEAVE_SCENE_TOOL_NAME = "leave_scene";
 /** Виртуальный инструмент «заблокировать персонажа» (обоюдное молчание в сцене). */
 export const BLOCK_TOOL_NAME = "block_character";
-/** Виртуальный инструмент «сказать фразу вслух» (общение — только тулами). */
+/** Виртуальный инструмент «сказать фразу вслух» (слышат все в сцене; общение — только тулами). */
 export const SAY_TOOL_NAME = "say";
+/** Виртуальный инструмент «шепнуть на ухо / сказать приватно» (слышит только адресат). */
+export const WHISPER_TOOL_NAME = "whisper";
 /** Виртуальный инструмент «написать сообщение в переписке» (телефон/чат). */
 export const TEXT_TOOL_NAME = "text_message";
 /** Виртуальный инструмент «посмотреть свой гардероб». */
@@ -606,10 +608,10 @@ export interface SceneConfig {
 }
 
 export const DEFAULT_SCENE_CONFIG: SceneConfig = {
-  turnDelayMs: 5000,
+  turnDelayMs: 2500,
   maxTurns: 0,
   maxIterPerTurn: 3,
-  contextEvents: 60,
+  contextEvents: 100,
   rulesExtra: "",
   pauseForHumans: false,
   maxApiCallsPerScene: 300,
@@ -634,6 +636,12 @@ export interface Scene {
   spentApiCalls: number;
   /** Потрачено токенов (prompt+completion) за всё время сцены */
   spentTokens: number;
+  /** Суммарное число входных токенов (prompt), для расчёта % попадания в кэш */
+  spentPromptTokens: number;
+  /** Суммарное число токенов, прочитанных из KV-кэша (cached_tokens) */
+  spentCachedTokens: number;
+  /** Суммарная стоимость вызовов сцены в USD (если провайдер возвращает usage.cost) */
+  spentCostUsd: number;
   createdAt: string;
 }
 
@@ -665,11 +673,18 @@ export interface ActionCall {
   offered?: boolean;
   /** id созданного предложения (для offered-вызовов) — карточка в ленте комнаты */
   offerId?: number;
+  /** Каноническая JSON-строка аргументов для стабильной реконструкции префикса кэша */
+  rawArgs?: string;
 }
+
+/** Тип личной инъекции Архитектора: мягкая мысль или сильное/безумное желание. */
+export type InjectKind = "thought" | "impulse";
 
 export interface EventPayload {
   /** speech: текст реплики */
   text?: string;
+  /** director (лично): тип вброса — мягкая мысль (по умолчанию) или сильное желание */
+  injectKind?: InjectKind;
   /** action: данные вызовов */
   iteration?: number;
   calls?: ActionCall[];
@@ -708,6 +723,16 @@ export interface ApiLog {
   responseJson: string | null;
   error: string | null;
   latencyMs: number | null;
+  /** Входные токены запроса (prompt_tokens) */
+  promptTokens: number | null;
+  /** Токены, прочитанные из KV-кэша (cached_tokens) */
+  cachedTokens: number | null;
+  /** Выходные токены ответа (completion_tokens) */
+  completionTokens: number | null;
+  /** Токены внутренних размышлений думающей модели (reasoning_tokens) */
+  reasoningTokens: number | null;
+  /** Стоимость вызова в USD (usage.cost от OpenRouter) */
+  costUsd: number | null;
   createdAt: string;
 }
 
@@ -966,6 +991,9 @@ export type StreamMessage =
       nextCharacterId: number | null;
       spentApiCalls?: number;
       spentTokens?: number;
+      spentPromptTokens?: number;
+      spentCachedTokens?: number;
+      spentCostUsd?: number;
     }
   | { type: "participants"; sceneId: number }
   /** Изменилась очередь заявок на инструменты (sceneId) */

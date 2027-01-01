@@ -1,20 +1,29 @@
 "use client";
 
 import { Check, ChevronDown } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 export interface DropdownOption {
   value: string;
   label: string;
+  title?: string;
+}
+
+interface MenuPos {
+  top?: number;
+  bottom?: number;
+  left: number;
+  minWidth: number;
+  maxHeight: number;
 }
 
 /**
  * Кастомный дропдаун вместо нативного <select>: нативный попап браузер
  * рисует сам — его нельзя стилизовать под тёмную тему, а позицию он
- * выбирает непредсказуемо. Меню позиционируется явно и в теме приложения.
- * size "sm" — компактный (чипы, строки таблиц), "md" — как поля ввода.
- * direction "auto" (по умолчанию): меню открывается вниз, а вверх — только
- * если снизу не хватает места; высота ограничивается свободным местом.
+ * выбирает непредсказуемо. Меню рендерится в document.body через портал
+ * с position: fixed и z-[250], поэтому никогда не перекрывается
+ * backdrop-blur шапками и не обрезается overflow-контейнерами.
  */
 export function Dropdown({
   value,
@@ -36,31 +45,72 @@ export function Dropdown({
   title?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const [dir, setDir] = useState<"up" | "down">("down");
-  const [menuMax, setMenuMax] = useState(256);
-  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<MenuPos | null>(null);
+  const triggerRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!open || direction !== "auto") return;
-    const el = ref.current;
+  /** Вычислить координаты портального меню относительно триггера и границ окна. */
+  const updatePosition = useCallback(() => {
+    const el = triggerRef.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
-    const below = window.innerHeight - r.bottom;
-    const above = r.top;
-    const wanted = Math.min(256, 24 + options.length * 34); // примерная высота меню
-    if (below >= Math.min(wanted, 180) || below >= above) {
-      setDir("down");
-      setMenuMax(Math.max(120, below - 12));
+    const gap = 6;
+    const margin = 12;
+    const below = window.innerHeight - r.bottom - gap - margin;
+    const above = r.top - gap - margin;
+    const wanted = Math.min(280, 16 + options.length * 36);
+
+    let effective: "up" | "down";
+    if (direction === "up" || direction === "down") {
+      effective = direction;
     } else {
-      setDir("up");
-      setMenuMax(Math.max(120, above - 12));
+      effective = below >= Math.min(wanted, 180) || below >= above ? "down" : "up";
     }
-  }, [open, direction, options.length]);
+
+    const menuWidth = menuRef.current?.offsetWidth ?? Math.max(r.width, 190);
+    const maxLeft = Math.max(margin, window.innerWidth - menuWidth - margin);
+    const left = Math.min(Math.max(margin, r.left), maxLeft);
+
+    if (effective === "up") {
+      setPos({
+        bottom: window.innerHeight - r.top + gap,
+        left,
+        minWidth: r.width,
+        maxHeight: Math.max(120, Math.min(320, above)),
+      });
+    } else {
+      setPos({
+        top: r.bottom + gap,
+        left,
+        minWidth: r.width,
+        maxHeight: Math.max(120, Math.min(320, below)),
+      });
+    }
+  }, [direction, options.length]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPos(null);
+      return;
+    }
+    updatePosition();
+    // Повторно подгоняем после первого рендера, когда известна реальная ширина меню
+    const raf = requestAnimationFrame(updatePosition);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open, updatePosition]);
 
   useEffect(() => {
     if (!open) return;
     const onDoc = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+      const target = e.target as Node;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
@@ -73,7 +123,6 @@ export function Dropdown({
     };
   }, [open]);
 
-  const effective = direction === "auto" ? dir : direction;
   const triggerCls =
     size === "md"
       ? `flex h-[38px] min-w-0 w-full items-center justify-between gap-2 rounded-lg border px-3 text-sm outline-none transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
@@ -88,8 +137,9 @@ export function Dropdown({
         }`;
 
   const current = options.find((o) => o.value === value);
+
   return (
-    <div ref={ref} className={`relative ${className}`}>
+    <div ref={triggerRef} className={`relative ${className}`}>
       <button
         type="button"
         title={title}
@@ -104,40 +154,52 @@ export function Dropdown({
           }`}
         />
       </button>
-      {open && (
-        <div
-          style={{ maxHeight: direction === "auto" ? menuMax : undefined }}
-          className={`anim-in absolute z-50 max-h-64 w-max min-w-full max-w-[min(24rem,calc(100vw-2rem))] overflow-y-auto rounded-lg border border-line bg-panel py-1 shadow-2xl ${
-            effective === "up" ? "bottom-full left-0 mb-1.5" : "top-full left-0 mt-1.5"
-          }`}
-        >
-          {options.length === 0 && (
-            <div className="px-3 py-2 text-xs text-muted">Нет вариантов</div>
-          )}
-          {options.map((o) => (
-            <button
-              key={o.value}
-              type="button"
-              onClick={() => {
-                onChange(o.value);
-                setOpen(false);
-              }}
-              className={`flex w-full items-center gap-2 whitespace-nowrap px-3 transition-colors ${
-                size === "md" ? "py-2 text-sm" : "py-1.5 text-xs"
-              } ${
-                o.value === value
-                  ? "bg-accent/15 text-fg"
-                  : "text-muted hover:bg-panel-2 hover:text-fg"
-              }`}
-            >
-              <span className="w-3.5 shrink-0">
-                {o.value === value && <Check className="h-3.5 w-3.5 text-accent" />}
-              </span>
-              {o.label}
-            </button>
-          ))}
-        </div>
-      )}
+      {open &&
+        pos &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={menuRef}
+            style={{
+              position: "fixed",
+              top: pos.top,
+              bottom: pos.bottom,
+              left: pos.left,
+              minWidth: pos.minWidth,
+              maxHeight: pos.maxHeight,
+              backgroundColor: "var(--color-panel)",
+            }}
+            className="anim-in z-[250] w-max max-w-[min(24rem,calc(100vw-1.5rem))] overflow-y-auto rounded-xl border border-line py-1 shadow-2xl shadow-black/80"
+          >
+            {options.length === 0 && (
+              <div className="px-3 py-2 text-xs text-muted">Нет вариантов</div>
+            )}
+            {options.map((o) => (
+              <button
+                key={o.value}
+                type="button"
+                title={o.title}
+                onClick={() => {
+                  onChange(o.value);
+                  setOpen(false);
+                }}
+                className={`flex w-full items-center gap-2 whitespace-nowrap px-3 text-left transition-colors ${
+                  size === "md" ? "py-2 text-sm" : "py-1.5 text-xs"
+                } ${
+                  o.value === value
+                    ? "bg-accent/20 text-fg"
+                    : "text-muted hover:bg-panel-2 hover:text-fg"
+                }`}
+              >
+                <span className="w-3.5 shrink-0">
+                  {o.value === value && <Check className="h-3.5 w-3.5 text-accent" />}
+                </span>
+                {o.label}
+              </button>
+            ))}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

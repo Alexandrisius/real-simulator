@@ -235,6 +235,35 @@ before touching the engine, prompt assembly, or scoring.
   `Engine.runVirtualTool`/`runSceneControlTool` — one shared path for
   `takeTurn` and `act`. The mock provider is untouched by these — it just
   answers whatever specs it is given.
+- **KV-cache stability (immutable prefix + Turn HUD)**: `buildSystemPrompt`
+  contains ONLY scene-immutable context (persona, rules, setting, goal,
+  static combo secrets) — zero dynamic per-turn state! All changing per-turn
+  data (place, participants' visible attributes & knowledge, character's own
+  state, wardrobe list, relations, blocks, pending/outgoing offers) goes into
+  `buildTurnHud` appended as the final ephemeral `user` message.
+  `buildMessages` always inserts a stable `messages[1]` user anchor
+  (`[Начало сцены...]`) and merges consecutive observations between turns.
+  `getVisibleEventsStable` trims history in coarse chunks (quantum 30) so
+  the prefix never shifts on every turn. Virtual tool specs (`respond_to_offer`
+  etc.) remain sorted and structurally stable across the scene (dynamic offer
+  ids and owned garment names are delivered via HUD, not by mutating tool
+  enums). `llm.ts` sends `prompt_cache_key` (`sim-s<sceneId>-c<charId>`),
+  `cache_control: { type: "ephemeral" }` (OpenRouter), and full OpenRouter
+  `reasoning: { effort: "xhigh" }` with automatic fallback to `"high"`.
+  Token/cache/cost telemetry is recorded in `api_logs` and accumulated on
+  `scenes` (`spentPromptTokens`, `spentCachedTokens`, `spentCostUsd`).
+- **Chat tools (`say`, `whisper`, `text_message`)**: `say` is ALWAYS audible
+  to everyone in the scene (`audience: "all"`; optional `to` only marks who
+  is addressed). Private close-range speech uses the virtual `whisper` tool
+  (`audience: [target.id]`); phone/DM messages use `text_message`
+  (`audience: [target.id]`). When an AI finishes a turn with `say`/`whisper`/
+  `text_message` (and no `*_browse` / errors), the engine ends the turn in
+  1 API call instead of forcing an extra empty confirmation iteration.
+- **World presets & export**: `src/lib/presets.ts` holds ready-to-play worlds
+  (incl. flagship `velvet_midnight`), installed via `POST /api/presets`;
+  `GET /api/world/export` exports the full world JSON without API keys.
+  `resetSceneFull` restores `scenes.initial_relations` captured on seating
+  (preserving campaign starting relations).
 - **Tools are data, not code**: agents can only propose declarative tool
   drafts (schema/audience/effects/cost); `executeTool` stays the only
   interpreter. Keep it that way. Products are plain cards, never tools.

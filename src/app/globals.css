@@ -1,16 +1,17 @@
 @import "tailwindcss";
 
 @theme {
-  --color-bg: #09090f;
-  --color-panel: #10101a;
-  --color-panel-2: #161622;
-  --color-line: #242433;
-  --color-line-2: #32324a;
-  --color-panel-3: #1b1b2a;
-  --color-fg: #e8e8f2;
-  --color-muted: #8f8fa6;
+  --color-bg: #08080e;
+  --color-panel: #10101b;
+  --color-panel-2: #171726;
+  --color-panel-3: #1e1e31;
+  --color-line: #252538;
+  --color-line-2: #343450;
+  --color-fg: #ededf7;
+  --color-muted: #9393ad;
   --color-accent: #8b5cf6;
   --color-accent-2: #6366f1;
+  --color-rose: #f43f5e;
   --color-ok: #34d399;
   --color-warn: #fbbf24;
   --color-err: #fb7185;
@@ -31,8 +32,9 @@ body {
 
 body {
   background:
-    radial-gradient(1200px 600px at 80% -10%, rgba(139, 92, 246, 0.07), transparent 60%),
-    radial-gradient(900px 500px at -10% 110%, rgba(99, 102, 241, 0.05), transparent 60%),
+    radial-gradient(1100px 560px at 82% -12%, rgba(139, 92, 246, 0.10), transparent 62%),
+    radial-gradient(900px 520px at -8% 110%, rgba(244, 63, 94, 0.06), transparent 60%),
+    radial-gradient(700px 420px at 45% 45%, rgba(99, 102, 241, 0.04), transparent 70%),
     var(--color-bg);
   color: var(--color-fg);
   font-family: var(--font-sans);

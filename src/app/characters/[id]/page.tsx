@@ -16,6 +16,7 @@ import {
   Textarea,
 } from "@/components/ui";
 import { api, apiDelete, apiPatch, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import { EmojiPicker } from "@/components/EmojiPicker";
 import { Combobox } from "@/components/Combobox";
 import type {
@@ -62,7 +63,7 @@ const emptyForm: FormState = {
   fallbackProviderId: null,
   fallbackModel: "",
   temperature: 0.8,
-  maxTokens: 1024,
+  maxTokens: 4096,
   toolIds: [],
   stateText: "{}",
   isHuman: false,
@@ -632,7 +633,12 @@ export default function CharacterEditorPage({
   };
 
   const remove = async () => {
-    if (!confirm(`Удалить персонажа «${form.name}»?`)) return;
+    const ok = await confirmDialog({
+      title: `Удалить персонажа «${form.name}»?`,
+      message: "Персонаж будет безвозвратно удалён из мира.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/characters/${numericId}`);

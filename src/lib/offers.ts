@@ -35,17 +35,21 @@ import { getHub } from "./engine/hub";
 /** Сколько ходов живёт предложение, пока цель молчит (потом сгорает). */
 export const OFFER_TTL_TURNS = 6;
 
-/** Спецификация виртуального тула ответа на предложение (enum id подставляет движок). */
+/** Спецификация виртуального тула ответа на предложение (всегда в списке тулов для стабильности KV-кэша). */
 export const RESPOND_TOOL_SPEC: ToolSpec = {
   name: RESPOND_TOOL_NAME,
   description:
-    "Ответить на предложение, которое тебе сделали (см. секцию «Тебе предлагают» в промпте). " +
-    "decision=accept — согласиться (действие произойдёт), decision=decline — отказаться. " +
-    "В words можно коротко объяснить решение своей репликой. Пока есть актуальное предложение — ответь на него в этот ход.",
+    "Ответить на формальное предложение с номером #id из блока «⚠️ ВХОДЯЩИЕ ПРЕДЛОЖЕНИЯ» в текущем состоянии хода. " +
+    "ВАЖНО: вызывай этот инструмент ТОЛЬКО если в текущем ходе явно указан блок «⚠️ ВХОДЯЩИЕ ПРЕДЛОЖЕНИЯ» с конкретным #id! " +
+    "Если такого блока нет — НЕ вызывай respond_to_offer (на обычные приглашения invite или слова отвечай через say, whisper или go_to). " +
+    "decision=accept — согласиться (действие произойдёт), decision=decline — отказаться.",
   parameters: {
     type: "object",
     properties: {
-      offer: { type: "string", description: "id предложения из секции «Тебе предлагают», например \"3\"" },
+      offer: {
+        type: "string",
+        description: "Точный числовой id из блока «⚠️ ВХОДЯЩИЕ ПРЕДЛОЖЕНИЯ», например \"3\"",
+      },
       decision: { type: "string", enum: ["accept", "decline"] },
       words: { type: "string", description: "необязательная короткая реплика при ответе" },
     },
@@ -239,7 +243,7 @@ export function executeRespond(input: {
         toolName: RESPOND_TOOL_NAME,
         args,
         ok: true,
-        result: `Ты отказался(ась) от «${title}» от ${proposer.name}.${
+        result: `Ты отказался(ась) от «${title}» от ${proposer.name}${words ? ` («${words}»)` : ""}.${
           stateChanges.length > 0
             ? ` Твоё состояние изменилось: ${stateChanges.map((c) => `${c.key}=${JSON.stringify(c.value)}`).join(", ")}.`
             : ""
@@ -338,6 +342,14 @@ export function executeRespond(input: {
     getHub().emitEvent(
       appendEvent(db, sceneId, turn, "director", null, [ex.outcome.targetId], {
         text: ex.outcome.noticeTarget,
+      })
+    );
+  }
+  // Рост навыка автора предложения при исполнении по согласию — лично ему
+  for (const up of ex.skillUps ?? []) {
+    getHub().emitEvent(
+      appendEvent(db, sceneId, turn, "system", proposer.id, [proposer.id], {
+        message: `Практика: навык «${up.label}» вырос до уровня ${up.toLevel}/${up.maxLevel} — ты чувствуешь, что начинает получаться лучше.`,
       })
     );
   }

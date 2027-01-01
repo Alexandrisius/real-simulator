@@ -8,6 +8,7 @@ import type {
   Audience,
   Character,
   ControlAction,
+  InjectKind,
   SceneStatus,
   SimEvent,
   ToolSpec,
@@ -24,7 +25,7 @@ import {
   getSceneLeftIds,
   getSceneParticipants,
   getToolsByIds,
-  getVisibleEvents,
+  getVisibleEventsStable,
   incrementSceneSpend,
   isPairBlocked,
   knowledgeOf,
@@ -78,10 +79,18 @@ import {
   WARDROBE_BROWSE_TOOL_NAME,
   WEAR_GARMENT_TOOL_NAME,
   WEAR_TOOL_NAME,
+  WHISPER_TOOL_NAME,
 } from "@/lib/types";
 import { RESPOND_TOOL_SPEC, executeRespond } from "@/lib/offers";
 import { BLOCK_SPEC, LEAVE_SPEC, executeBlock, executeLeave } from "@/lib/stops";
-import { executeSay, executeTextMessage, SAY_SPEC, TEXT_SPEC } from "@/lib/chat";
+import {
+  executeSay,
+  executeTextMessage,
+  executeWhisper,
+  SAY_SPEC,
+  TEXT_SPEC,
+  WHISPER_SPEC,
+} from "@/lib/chat";
 import {
   wearOwnedGarment,
   wardrobeTextFor,
@@ -116,6 +125,13 @@ const ITER_DELAY_MS = 600;
 /** Сколько одинаковых действий подряд считается спамом. */
 const REPEAT_SPAM_THRESHOLD = 3;
 
+/** Информационные тулы (только чтение): после них агенту всегда нужна ещё итерация для действия. */
+const READ_ONLY_TOOLS = new Set<string>([SHOP_BROWSE_TOOL, WARDROBE_BROWSE_TOOL_NAME]);
+/** Инструменты общения: после их успешного вызова (без ошибок и browse) ход логично завершён. */
+const SPEECH_TOOLS = new Set<string>([SAY_TOOL_NAME, WHISPER_TOOL_NAME, TEXT_TOOL_NAME]);
+/** Стоп-инструменты: завершают участие персонажа сразу. */
+const STOP_TOOLS = new Set<string>([LEAVE_SCENE_TOOL_NAME, BLOCK_TOOL_NAME]);
+
 export class Engine {
   private runs = new Map<number, RunState>();
 
@@ -135,6 +151,9 @@ export class Engine {
     nextCharacterId: number | null;
     spentApiCalls: number;
     spentTokens: number;
+    spentPromptTokens: number;
+    spentCachedTokens: number;
+    spentCostUsd: number;
   } {
     const scene = getScene(sceneId);
     const run = this.runs.get(sceneId);
@@ -151,6 +170,9 @@ export class Engine {
       nextCharacterId,
       spentApiCalls: scene?.spentApiCalls ?? 0,
       spentTokens: scene?.spentTokens ?? 0,
+      spentPromptTokens: scene?.spentPromptTokens ?? 0,
+      spentCachedTokens: scene?.spentCachedTokens ?? 0,
+      spentCostUsd: scene?.spentCostUsd ?? 0,
     };
   }
 
@@ -220,6 +242,14 @@ export class Engine {
     const dead = this.conversationDeadReason(sceneId);
     if (dead) throw new Error(`Сцена не может продолжиться: ${dead}. Сбросьте сцену или начните новую.`);
     const run = this.ensureRun(sceneId);
+    // Если лимит ходов уже исчерпан — не проигрываем 1 багованный ход с мгновенным обрывом,
+    // а явно просим увеличить лимит (или выбрать «Без лимита») в шапке сцены.
+    const sc = getScene(sceneId);
+    if (sc && sc.config.maxTurns > 0 && run.turn >= sc.config.maxTurns) {
+      throw new Error(
+        `Достигнут лимит ходов (${sc.config.maxTurns}). Увеличьте лимит в шапке сцены (например, +20 ходов или «Без лимита»), чтобы продолжить.`
+      );
+    }
     run.charIds = charIds;
     run.status = "running";
     run.errors = 0;
@@ -316,6 +346,11 @@ export class Engine {
     if (scene && scene.config.maxTurns > 0 && run.turn >= scene.config.maxTurns) {
       this.runs.delete(sceneId);
       setSceneStatus(sceneId, "finished");
+      getHub().emitEvent(
+        appendEvent(getDb(), sceneId, run.turn, "system", null, "all", {
+          message: `Достигнут лимит ходов (${scene.config.maxTurns}). Выберите новый лимит в шапке сцены (например, +20 ходов или «Без лимита»), чтобы продолжить.`,
+        })
+      );
     }
   }
 
@@ -482,6 +517,9 @@ export class Engine {
 
     // Списки существующих сущностей для enum-ов в схемах тулов: агент выбирает
     // из реальных имён/ключей, а не гадает (ошибка = список допустимых).
+    // Для 90%+ попадания в KV-кэш состав и порядок toolSpecs держим максимально
+    // СТАБИЛЬНЫМИ на всю сцену: не переписываем enum на id офферов и не
+    // добавляем/убираем respond_to_offer или wear_garment на лету.
     const otherNames = participants.filter((p) => p.id !== character.id).map((p) => p.name);
     const placeNames = listPlaces().map((p) => p.name);
     const slotNames = listClothingSlots().map((s) => s.slot);
@@ -515,9 +553,9 @@ export class Engine {
         ? withEntityEnums(t.parametersSchema, t.targetParam, enumCtx)
         : { type: "object", properties: {} },
     }));
-    // Виртуальный инструмент заявок: добавляется к тула персонажа, не хранится в БД.
+    // Виртуальный инструмент заявок: добавляется к тулам персонажа, не хранится в БД.
     if (scene.config.allowToolRequests) {
-      toolSpecs.push({ ...REQUEST_TOOL_SPEC, parameters: { ...REQUEST_TOOL_SPEC.parameters } });
+      toolSpecs.push({ ...REQUEST_TOOL_SPEC, parameters: cloneParams(REQUEST_TOOL_SPEC.parameters) });
     }
     // Заявление о скрытой характеристике: доступно, когда в мире есть скрытое.
     const hiddenPresent = hiddenAttrKeys.length > 0;
@@ -533,7 +571,6 @@ export class Engine {
       );
     }
     // Места: go_to/invite доступны, когда в реестре есть хоть одно место.
-    // Описания пересобираем на каждом ходу — места могли добавиться/переименоваться.
     if (placeNames.length > 0) {
       const listText = placeListText();
       toolSpecs.push(
@@ -563,48 +600,64 @@ export class Engine {
     const shopAvailable = shopItemNames.length > 0;
     if (shopAvailable) {
       toolSpecs.push(
-        { ...SHOP_BROWSE_SPEC, parameters: { ...SHOP_BROWSE_SPEC.parameters } },
+        { ...SHOP_BROWSE_SPEC, parameters: cloneParams(SHOP_BROWSE_SPEC.parameters) },
         withSpecEnum(withSpecEnum(SHOP_BUY_SPEC, "item", shopItemNames), "for", otherNames)
       );
     }
-    // Предложения, ждущие ответа ЭТОГО персонажа: тул ответа виден только ему.
+    // Предложения и согласие: держим respond_to_offer СТАБИЛЬНО в toolSpecs на всю
+    // сцену (если у кого-то из участников есть consent-тул или уже есть офферы),
+    // БЕЗ переписывания enum на меняющиеся id офферов — иначе кэш пробивается на 100%!
     const pendingIncoming = listPendingOffersForCharacter(sceneId, character.id);
-    if (pendingIncoming.length > 0) {
+    const outgoing = listPendingOffersForScene(sceneId).filter((o) => o.fromId === character.id);
+    const sceneHasConsent =
+      participants.some((p) =>
+        p.toolIds.some((tid) => allTools.find((t) => t.id === tid)?.requiresConsent)
+      ) ||
+      pendingIncoming.length > 0 ||
+      outgoing.length > 0;
+    if (sceneHasConsent) {
+      toolSpecs.push({ ...RESPOND_TOOL_SPEC, parameters: cloneParams(RESPOND_TOOL_SPEC.parameters) });
+    }
+    // Стоп-инструменты: персонаж сам может прекратить общение (экономия токенов).
+    const stopsAllowed = scene.config.allowAgentStops !== false && participants.length > 1;
+    if (stopsAllowed) {
       toolSpecs.push(
-        withSpecEnum(RESPOND_TOOL_SPEC, "offer", pendingIncoming.map((o) => String(o.id)))
+        { ...LEAVE_SPEC, parameters: cloneParams(LEAVE_SPEC.parameters) },
+        withSpecEnum(BLOCK_SPEC, "target", otherNames)
       );
     }
-  // Стоп-инструменты: персонаж сам может прекратить общение (экономия токенов).
-  const stopsAllowed = scene.config.allowAgentStops !== false && participants.length > 1;
-  if (stopsAllowed) {
-    toolSpecs.push({ ...LEAVE_SPEC }, withSpecEnum(BLOCK_SPEC, "target", otherNames));
-  }
-  // Общение — только тулами: реплики текстом это мысли, их никто не слышит.
-  if (otherNames.length > 0) {
-    toolSpecs.push(
-      withSpecEnum(SAY_SPEC, "to", otherNames),
-      withSpecEnum(TEXT_SPEC, "to", otherNames)
-    );
-  }
-  // Личный гардероб: агент может посмотреть шкаф и переодеться.
-  const ownedGarments = listCharacterGarments(character.id);
-  if (ownedGarments.length > 0) {
-    toolSpecs.push(
-      { ...WARDROBE_BROWSE_SPEC },
-      withSpecEnum(WEAR_GARMENT_SPEC, "garment", ownedGarments.map((g) => g.name))
-    );
-  }
-
-    // Блокировки: события заблокированных друг другом участников не видны.
-    const blockedIds = blockedIdsFor(sceneId, character.id);
-    let visible = getVisibleEvents(sceneId, character.id, scene.config.contextEvents);
-    if (blockedIds.length > 0) {
-      visible = visible.filter((ev) => ev.actorId == null || !blockedIds.includes(ev.actorId));
+    // Общение — только тулами: say (вслух всем), whisper (шёпот одному), text_message (телефон).
+    if (otherNames.length > 0) {
+      toolSpecs.push(
+        withSpecEnum(SAY_SPEC, "to", otherNames),
+        withSpecEnum(WHISPER_SPEC, "to", otherNames),
+        withSpecEnum(TEXT_SPEC, "to", otherNames)
+      );
     }
+    // Личный гардероб: включаем стабильно при наличии одежды в мире (вещи шкафа
+    // передаются в динамическом HUD хода — без пробития кэша при покупках).
+    const ownedGarments = listCharacterGarments(character.id);
+    if (clothingPresent && garments.length > 0) {
+      toolSpecs.push(
+        { ...WARDROBE_BROWSE_SPEC, parameters: cloneParams(WARDROBE_BROWSE_SPEC.parameters) },
+        { ...WEAR_GARMENT_SPEC, parameters: cloneParams(WEAR_GARMENT_SPEC.parameters) }
+      );
+    }
+    // Детерминированный порядок тулов — инвариант префикса KV-кэша.
+    toolSpecs.sort((a, b) => a.name.localeCompare(b.name));
+
+    // Чанковая выборка видимых событий (с фильтрацией блокировок ДО обрезки) —
+    // держит префикс истории стабильным 30 ходов подряд.
+    const blockedIds = blockedIdsFor(sceneId, character.id);
+    const leftIds = getSceneLeftIds(sceneId);
+    const {
+      events: visible,
+      droppedCount,
+      droppedSummary,
+    } = getVisibleEventsStable(sceneId, character.id, scene.config.contextEvents, blockedIds);
     const goals = getSceneGoals(sceneId);
     const nameOf = (id: number) => participants.find((p) => p.id === id)?.name ?? `#${id}`;
     const titleOfTool = (name: string) => allTools.find((t) => t.name === name)?.title || name;
-    const outgoing = listPendingOffersForScene(sceneId).filter((o) => o.fromId === character.id);
     const messages = buildMessages({
       character,
       scene,
@@ -620,10 +673,7 @@ export class Engine {
       knowledge: knowledgeOf(character.id),
       hasHiddenAttributes: hiddenPresent,
       hasClothing: clothingPresent,
-      hasConsentTools:
-        tools.some((t) => t.requiresConsent) ||
-        pendingIncoming.length > 0 ||
-        outgoing.length > 0,
+      hasConsentTools: sceneHasConsent,
       allowStops: stopsAllowed,
       pendingOffers: pendingIncoming.map((o) => ({
         id: o.id,
@@ -636,6 +686,10 @@ export class Engine {
         toName: nameOf(o.toId),
       })),
       blockedNames: blockedIds.map((id) => nameOf(id)),
+      leftIds,
+      ownedGarmentNames: ownedGarments.map((g) => g.name),
+      droppedCount,
+      droppedSummary,
       comboSecrets: listCombos()
         .filter((c) => c.knowers.includes(character.id))
         .map((c) => ({
@@ -712,8 +766,9 @@ export class Engine {
             temperature: character.temperature,
             maxTokens: character.maxTokens,
             signal: AbortSignal.any([run.abort.signal, AbortSignal.timeout(MODEL_TIMEOUT_MS)]),
-            // Стабильная «беседа» для гейтвея OpenCode (x-opencode-session).
+            // Стабильная «беседа» для OpenCode и sticky KV-cache ключ для OpenRouter.
             sessionId: `char-${character.id}`,
+            cacheKey: `sim-s${sceneId}-c${character.id}`,
             mockContext: {
               actor: character.name,
               others: participants.filter((p) => p.id !== character.id).map((p) => p.name),
@@ -721,7 +776,9 @@ export class Engine {
               shopItems: products.map((p) => p.name),
             },
           },
-          fallbackConfig
+          fallbackConfig,
+          MODEL_TIMEOUT_MS,
+          iteration > 0
         );
         completion = outcome.completion;
         usedFallback = outcome.usedFallback;
@@ -748,6 +805,12 @@ export class Engine {
             })
           );
         }
+        const usage = completion.usage;
+        const promptTokens = usage?.prompt_tokens ?? 0;
+        const completionTokens = usage?.completion_tokens ?? 0;
+        const cachedTokens = usage?.cachedTokens ?? 0;
+        const reasoningTokens = usage?.reasoningTokens ?? 0;
+        const costUsd = usage?.costUsd ?? 0;
         appendApiLog(db, {
           sceneId,
           characterId: character.id,
@@ -758,13 +821,20 @@ export class Engine {
           responseJson: JSON.stringify(completion.raw),
           error: null,
           latencyMs: Date.now() - started,
+          promptTokens: usage?.prompt_tokens ?? null,
+          cachedTokens: usage ? cachedTokens : null,
+          completionTokens: usage?.completion_tokens ?? null,
+          reasoningTokens: usage ? reasoningTokens : null,
+          costUsd: usage && costUsd > 0 ? costUsd : null,
         });
-        // Учёт расхода: +1 вызов, +токены из usage (если провайдер их отдаёт).
-        const usage = completion.usage;
+        // Учёт расхода: +1 вызов, +токены, +кэш и стоимость USD
         incrementSceneSpend(
           sceneId,
           1,
-          (usage?.prompt_tokens ?? 0) + (usage?.completion_tokens ?? 0)
+          promptTokens + completionTokens,
+          promptTokens,
+          cachedTokens,
+          costUsd
         );
       } catch (e) {
         // Пользовательский abort (пауза/стоп) — это не ошибка; таймаут — ошибка.
@@ -886,14 +956,15 @@ export class Engine {
             toolName === GO_TOOL_NAME ||
             toolName === INVITE_TOOL_NAME ||
             toolName === SAY_TOOL_NAME ||
+            toolName === WHISPER_TOOL_NAME ||
             toolName === TEXT_TOOL_NAME ||
             toolName === WARDROBE_BROWSE_TOOL_NAME ||
             toolName === WEAR_GARMENT_TOOL_NAME
           ) {
-            // Виртуальные тулы (магазин/заявления/одежда): не хранятся в БД.
+            // Виртуальные тулы (магазин/заявления/одежда/общение): не хранятся в БД.
             const fresh = getCharacter(character.id) ?? character;
             const vir = this.runVirtualTool(sceneId, turnNo, fresh, participants, toolName, args);
-            callResult = vir.call;
+            callResult = { ...vir.call, callId };
             stateChanges.push(...vir.stateChanges);
             relationChanges.push(...vir.relationChanges);
           } else if (!tool) {
@@ -1012,6 +1083,8 @@ export class Engine {
               return "aborted";
             }
           }
+          // Фиксируем каноническую JSON-строку аргументов для 100% совпадения префикса KV-кэша
+          callResult = { ...callResult, rawArgs: JSON.stringify(callResult.args) };
           executed.push(callResult);
         }
 
@@ -1024,20 +1097,38 @@ export class Engine {
             relationChanges: relationChanges.length > 0 ? relationChanges : undefined,
           })
         );
-        if (stateChanges.length > 0) getHub().emitParticipants(sceneId);
+        if (
+          stateChanges.length > 0 ||
+          relationChanges.length > 0 ||
+          executed.some((c) => c.toolName === GO_TOOL_NAME && c.ok)
+        ) {
+          getHub().emitParticipants(sceneId);
+        }
+
+        // Умное завершение итераций внутри хода:
+        // лишние раундтрипы после успешного say/whisper/text_message жгли 2x API и
+        // заставляли модели дописывать бесполезные монологи или спамить действиями.
+        const hadStop = executed.some((c) => c.ok && STOP_TOOLS.has(c.toolName));
+        const hadReadOnly = executed.some((c) => c.ok && READ_ONLY_TOOLS.has(c.toolName));
+        const hadError = executed.some((c) => !c.ok);
+        const hadSpeech = executed.some((c) => c.ok && SPEECH_TOOLS.has(c.toolName));
+
+        if (hadStop) break;
+        if (hadSpeech && !hadReadOnly && !hadError) break;
+        if (!hadReadOnly && !hadError && iteration >= 1) break;
+        if (iteration + 1 >= maxIter) break;
 
         // Протокол OpenAI: один assistant (content + tool_calls), затем tool-ответы
-        // с теми же id. Реплика выше уже записана событием, здесь — один раз.
-        // Дубль-реплику (== аргументу тула) в живой протокол не кладём.
+        // с теми же id и теми же каноническими rawArgs, что лягут в buildMessages.
         messages.push({
           role: "assistant",
           content: content && !dupInCall ? msg.content : null,
-          tool_calls: executed.map((c, i) => ({
+          tool_calls: executed.map((c) => ({
             id: c.callId,
             type: "function" as const,
             function: {
-              name: rawCalls[i].function.name,
-              arguments: rawCalls[i].function.arguments ?? "{}",
+              name: c.toolName,
+              arguments: c.rawArgs ?? JSON.stringify(c.args),
             },
           })),
         });
@@ -1049,22 +1140,19 @@ export class Engine {
             content: c.result,
           });
         }
-        // Между итерациями НЕТ новых реплик других участников (они ходят
-        // отдельно) — без этой ремарки модели выдумывают ответ собеседника
-        // и строчат сообщения подряд. Ремарка фактологична всегда.
-        messages.push({
-          role: "user",
-          content:
-            "(Твой ход продолжается. Другие участники сейчас НЕ отвечали — их реплики будут в их собственных ходах, не выдумывай их. " +
-            "Если сообщение уже отправлено — лучше заверши ход и дождись ответа; продолжай только если есть что добавить.)",
-        });
+        // Точечная подсказка продолжения (без провоцирования галлюцинаций за других)
+        const continuePrompt = hadError
+          ? "(Один из вызовов не выполнился — учти причину: исправь действие, выбери другой путь или отреагируй словами. Другие участники ещё не ходили.)"
+          : hadReadOnly
+            ? "(Ты посмотрел(а) список. Теперь можешь совершить покупку/переодевание и/или сказать реплику. Другие участники ещё не ходили.)"
+            : "(Действие выполнено. Другие участники ещё НЕ отвечали — их ход будет позже. Если хочешь добавить короткую реплику через say/whisper/text_message — сделай это сейчас, иначе заверши ход.)";
+        messages.push({ role: "user", content: continuePrompt });
         iteration += 1;
-        // Небольшая пауза между итерациями — чтобы модель не молотила запросы.
         await this.sleep(ITER_DELAY_MS, run);
-        continue; // даём модели возможность добавить реплику после действия
+        continue;
       }
 
-      if (!content) {
+      if (!content && iteration === 0) {
         getHub().emitEvent(
           appendEvent(db, sceneId, turnNo, "system", character.id, "all", {
             message: `Модель ${character.name} вернула пустой ответ без действий.`,
@@ -1077,12 +1165,23 @@ export class Engine {
   }
 
   /** Вставка события от режиссёра (пользователя). */
-  inject(sceneId: number, text: string, audience: Audience): SimEvent {
+  /**
+   * Вброс Архитектора: событие мира (audience="all") либо личная мысль/желание.
+   * kind="thought" — мягкая мысль; kind="impulse" — сильное/непреодолимое желание.
+   */
+  inject(
+    sceneId: number,
+    text: string,
+    audience: Audience,
+    kind: InjectKind = "thought"
+  ): SimEvent {
     const rt = this.getRuntime(sceneId);
     const turn = rt.turn + (rt.status === "running" ? 1 : 0);
-    const ev = appendEvent(getDb(), sceneId, turn, "director", null, audience, {
-      text,
-    });
+    const payload =
+      kind === "impulse" && audience !== "all"
+        ? { text, injectKind: "impulse" as const }
+        : { text };
+    const ev = appendEvent(getDb(), sceneId, turn, "director", null, audience, payload);
     getHub().emitEvent(ev);
     return ev;
   }
@@ -1293,9 +1392,10 @@ export class Engine {
     const none = { call: null as unknown as ActionCall, stateChanges: [], relationChanges: [] };
 
     if (toolName === SHOP_BROWSE_TOOL || toolName === SHOP_BUY_TOOL) {
-      // Магазин существует, только пока в нём есть товары: без них вызов
-      // (модель могла угадать имя) — отказ, а не пустая витрина.
-      if (listProducts().length === 0) {
+      // Магазин существует, когда в нём есть товары ИЛИ продаваемая одежда (price > 0).
+      const hasShopItems =
+        listProducts().length > 0 || listGarments().some((g) => g.price > 0);
+      if (!hasShopItems) {
         return {
           call: {
             callId,
@@ -1434,6 +1534,24 @@ export class Engine {
           result: ex.result,
           observation: ex.observation,
           audience: ex.audience,
+          targetId: ex.targetId,
+        },
+        stateChanges: [],
+        relationChanges: [],
+      };
+    }
+    if (toolName === WHISPER_TOOL_NAME) {
+      const ex = executeWhisper({ actor: character, participants, args });
+      return {
+        call: {
+          callId,
+          toolName,
+          args,
+          ok: ex.ok,
+          result: ex.result,
+          observation: ex.observation,
+          audience: ex.audience,
+          targetId: ex.targetId,
         },
         stateChanges: [],
         relationChanges: [],
@@ -1450,6 +1568,7 @@ export class Engine {
           result: ex.result,
           observation: ex.observation,
           audience: ex.audience,
+          targetId: ex.targetId,
         },
         stateChanges: [],
         relationChanges: [],
@@ -1499,7 +1618,8 @@ export class Engine {
     sceneId: number,
     characterId: number,
     toolName: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    opts?: { noAutoResume?: boolean }
   ): { event: SimEvent; ok: boolean; result: string } {
     const scene = getScene(sceneId);
     if (!scene) throw new Error("Сцена не найдена");
@@ -1509,6 +1629,8 @@ export class Engine {
       .filter((c): c is Character => c !== null);
     const rt = this.getRuntime(sceneId);
     const turn = rt.turn + (rt.status === "running" ? 1 : 0);
+    const shouldAutoResume = (ok: boolean) =>
+      !opts?.noAutoResume && ok && !READ_ONLY_TOOLS.has(toolName);
 
     // Виртуальные тулы доступны всем и без привязки в toolIds.
     if (
@@ -1520,14 +1642,14 @@ export class Engine {
       const res = this.runSceneControlTool(sceneId, turn, character, participants, toolName, args);
       const ev = appendEvent(getDb(), sceneId, turn, "action", character.id, res.call.audience, {
         iteration: -1,
-        calls: [res.call],
+        calls: [{ ...res.call, rawArgs: JSON.stringify(res.call.args) }],
         stateChanges: res.stateChanges.length > 0 ? res.stateChanges : undefined,
         relationChanges: res.relationChanges.length > 0 ? res.relationChanges : undefined,
       });
       getHub().emitEvent(ev);
       if (res.stateChanges.length > 0 || res.relationChanges.length > 0)
         getHub().emitParticipants(sceneId);
-      this.autoResume(sceneId);
+      if (!res.sceneEnded && shouldAutoResume(res.call.ok)) this.autoResume(sceneId);
       return { event: ev, ok: res.call.ok, result: res.call.result };
     }
     if (
@@ -1539,6 +1661,7 @@ export class Engine {
       toolName === GO_TOOL_NAME ||
       toolName === INVITE_TOOL_NAME ||
       toolName === SAY_TOOL_NAME ||
+      toolName === WHISPER_TOOL_NAME ||
       toolName === TEXT_TOOL_NAME ||
       toolName === WARDROBE_BROWSE_TOOL_NAME ||
       toolName === WEAR_GARMENT_TOOL_NAME
@@ -1546,14 +1669,19 @@ export class Engine {
       const vir = this.runVirtualTool(sceneId, turn, character, participants, toolName, args);
       const ev = appendEvent(getDb(), sceneId, turn, "action", character.id, vir.call.audience, {
         iteration: -1,
-        calls: [vir.call],
+        calls: [{ ...vir.call, rawArgs: JSON.stringify(vir.call.args) }],
         stateChanges: vir.stateChanges.length > 0 ? vir.stateChanges : undefined,
         relationChanges: vir.relationChanges.length > 0 ? vir.relationChanges : undefined,
       });
       getHub().emitEvent(ev);
-      if (vir.stateChanges.length > 0 || vir.relationChanges.length > 0)
+      if (
+        vir.stateChanges.length > 0 ||
+        vir.relationChanges.length > 0 ||
+        (toolName === GO_TOOL_NAME && vir.call.ok)
+      ) {
         getHub().emitParticipants(sceneId);
-      this.autoResume(sceneId);
+      }
+      if (shouldAutoResume(vir.call.ok)) this.autoResume(sceneId);
       return { event: ev, ok: vir.call.ok, result: vir.call.result };
     }
 
@@ -1564,9 +1692,35 @@ export class Engine {
       throw new Error(`Инструмент "${toolName}" недоступен персонажу. Доступны: ${available}`);
     }
 
-    const ex = executeTool({ tool, actor: character, participants, args, scene, turn });
+    // Единая валидация с enum-инъекцией, как у ИИ-агента
+    const otherNames = participants.filter((p) => p.id !== character.id).map((p) => p.name);
+    const enumSchema = tool.parametersSchema?.type
+      ? withEntityEnums(tool.parametersSchema, tool.targetParam, {
+          participants: otherNames,
+          places: listPlaces().map((p) => p.name),
+          products: [
+            ...listProducts().map((p) => p.name),
+            ...listGarments()
+              .filter((g) => g.price > 0)
+              .map((g) => g.name),
+          ],
+          slots: listClothingSlots().map((s) => s.slot),
+          attributes: listAttributes().map((a) => a.key),
+        })
+      : tool.parametersSchema;
+
+    const ex = executeTool({
+      tool: { ...tool, parametersSchema: enumSchema },
+      actor: character,
+      participants,
+      args,
+      scene,
+      turn,
+    });
     let actResult = ex.result;
-    // Комбо при ручном действии — тот же путь, что и у модели.
+    const allStateChanges = [...ex.stateChanges];
+    const allRelationChanges = [...ex.relationChanges];
+    // Комбо при ручном действии — тот же путь, что и у модели (сохраняя stateChanges/relationChanges!).
     if (ex.ok && !ex.offered) {
       const comboTarget =
         tool.audience === "target" && tool.targetParam
@@ -1574,6 +1728,8 @@ export class Engine {
           : null;
       for (const f of checkCombos({ sceneId, turn, actor: character, toolName, target: comboTarget })) {
         actResult += f.resultNote;
+        allStateChanges.push(...f.stateChanges);
+        allRelationChanges.push(...f.relationChanges);
       }
     }
     const callId = `manual_${Date.now().toString(36)}`;
@@ -1584,6 +1740,7 @@ export class Engine {
           callId,
           toolName,
           args,
+          rawArgs: JSON.stringify(args),
           ok: ex.ok,
           result: actResult,
           observation: ex.observation,
@@ -1594,8 +1751,8 @@ export class Engine {
           offerId: ex.offered ? ex.offerId : undefined,
         },
       ],
-      stateChanges: ex.stateChanges.length > 0 ? ex.stateChanges : undefined,
-      relationChanges: ex.relationChanges.length > 0 ? ex.relationChanges : undefined,
+      stateChanges: allStateChanges.length > 0 ? allStateChanges : undefined,
+      relationChanges: allRelationChanges.length > 0 ? allRelationChanges : undefined,
     });
     getHub().emitEvent(ev);
     // Исход и рост навыка при ручном действии — те же личные уведомления, что и у ИИ.
@@ -1614,9 +1771,9 @@ export class Engine {
         })
       );
     }
-    if (ex.stateChanges.length > 0 || ex.relationChanges.length > 0)
+    if (allStateChanges.length > 0 || allRelationChanges.length > 0)
       getHub().emitParticipants(sceneId);
-    this.autoResume(sceneId);
+    if (shouldAutoResume(ex.ok)) this.autoResume(sceneId);
     return { event: ev, ok: ex.ok, result: actResult };
   }
 }

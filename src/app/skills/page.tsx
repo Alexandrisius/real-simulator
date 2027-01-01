@@ -15,6 +15,7 @@ import {
   PageHeader,
 } from "@/components/ui";
 import { api, apiDelete, apiPatch, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import { EmojiPicker } from "@/components/EmojiPicker";
 import type { Skill, Tool } from "@/lib/types";
 
@@ -102,12 +103,12 @@ export default function SkillsPage() {
   };
 
   const remove = async (s: Skill) => {
-    if (
-      !confirm(
-        `Удалить навык «${s.label}»? Вместе с ним уйдут счётчики практики, связанная скрытая характеристика ${s.attributeKey} и привязка тулов к нему.`
-      )
-    )
-      return;
+    const ok = await confirmDialog({
+      title: `Удалить навык «${s.label}»?`,
+      message: `Вместе с ним уйдут счётчики практики, связанная скрытая характеристика ${s.attributeKey} и привязка инструментов к нему.`,
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/skills/${s.key}`);

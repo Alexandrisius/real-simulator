@@ -16,6 +16,7 @@ import {
   Toggle,
 } from "@/components/ui";
 import { api, apiDelete, apiPatch, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import type { Provider, ProviderKind, ProviderThinkingMode } from "@/lib/types";
 
 const KIND_OPTIONS: { value: ProviderKind; label: string; hint: string; defaultUrl: string }[] = [
@@ -143,7 +144,12 @@ export default function ProvidersPage() {
   };
 
   const remove = async (p: Provider) => {
-    if (!confirm(`Удалить провайдера «${p.name}»?`)) return;
+    const ok = await confirmDialog({
+      title: `Удалить провайдера «${p.name}»?`,
+      message: "Персонажи, привязанные к этому провайдеру, не смогут отвечать без новой привязки.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/providers/${p.id}`);
@@ -210,8 +216,8 @@ export default function ProvidersPage() {
               />
             </Field>
             <Field
-              label="Размышления (thinking)"
-              hint="Для GLM/Z.AI-совместимых API: «по максимуму» — глубокие рассуждения (точнее, медленнее), «выключить» — мгновенные ответы. Другие API могут не знать этот параметр — оставляйте «по умолчанию»."
+              label="Размышления (reasoning / thinking)"
+              hint="Для OpenRouter (DeepSeek V4.1, Claude, OpenAI) включает reasoning.effort = xhigh/high и автоматический KV-кэш; для GLM/Z.AI — thinking.type. «выключить» отключает рассуждения для мгновенных ответов."
             >
               <Select
                 value={form.thinkingMode}

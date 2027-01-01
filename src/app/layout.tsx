@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import "./globals.css";
 import Sidebar from "@/components/Sidebar";
+import ConfirmHost from "@/components/ConfirmHost";
 
 export const metadata: Metadata = {
   title: "Real Simulator",
@@ -17,6 +18,7 @@ export default function RootLayout({
           <Sidebar />
           <main className="min-w-0 flex-1">{children}</main>
         </div>
+        <ConfirmHost />
       </body>
     </html>
   );

@@ -8,6 +8,12 @@ export interface StatusPayload {
   status: SceneStatus;
   turn: number;
   nextCharacterId: number | null;
+  /** Счётчики расходов сцены для живого обновления шапки комнаты по SSE */
+  spentApiCalls?: number;
+  spentTokens?: number;
+  spentPromptTokens?: number;
+  spentCachedTokens?: number;
+  spentCostUsd?: number;
 }
 
 class Hub extends EventEmitter {

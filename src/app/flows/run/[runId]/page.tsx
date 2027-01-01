@@ -36,6 +36,7 @@ import {
   PageHeader,
 } from "@/components/ui";
 import { api, apiDelete, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import type { FlowCondition, FlowEdge, FlowRunReport, SimEvent } from "@/lib/types";
 
 interface RunNodeInfo {
@@ -332,7 +333,12 @@ export default function FlowRunPage({ params }: { params: Promise<{ runId: strin
   };
 
   const stopRun = async () => {
-    if (!confirm("Остановить прогон? Активные сцены встанут на паузу.")) return;
+    const ok = await confirmDialog({
+      title: "Остановить прогон сценария?",
+      message: "Активные сцены прогона будут поставлены на паузу.",
+      confirmLabel: "Остановить",
+    });
+    if (!ok) return;
     setBusy("stop");
     try {
       await apiDelete(`/api/flow-runs/${rid}`);

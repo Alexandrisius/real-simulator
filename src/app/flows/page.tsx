@@ -15,6 +15,7 @@ import {
   Textarea,
 } from "@/components/ui";
 import { api, apiDelete, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import type { Flow } from "@/lib/types";
 
 export default function FlowsPage() {
@@ -75,7 +76,12 @@ export default function FlowsPage() {
   };
 
   const remove = async (f: Flow) => {
-    if (!confirm(`Удалить сценарий «${f.name}»? Прогоны и их отчёты удалятся тоже.`)) return;
+    const ok = await confirmDialog({
+      title: `Удалить сценарий «${f.name}»?`,
+      message: "Все прогоны этого сценария и их отчёты удалятся тоже.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/flows/${f.id}`);

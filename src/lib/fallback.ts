@@ -78,21 +78,31 @@ export function detectRefusal(input: {
   content: string;
   toolCallArguments: string[];
   finishReason?: string | null;
+  /** На повторных итерациях хода (it > 0) пустой ответ без tool_calls — нормальное завершение хода */
+  allowEmpty?: boolean;
+  /** Был ли текст размышлений (reasoning): помогает отличить обрыв лимита токенов от тихой цензуры */
+  hasReasoning?: boolean;
 }): RefusalVerdict {
-  const { content, toolCallArguments, finishReason } = input;
+  const { content, toolCallArguments, finishReason, allowEmpty, hasReasoning } = input;
   const hasToolCalls = toolCallArguments.length > 0;
 
   if (finishReason === "content_filter") {
     return { refused: true, reason: "провайдер заблокировал ответ (content_filter)" };
   }
-  // Тихий обрыв (Gemini и др.): 200 OK, но ни мыслей, ни действий.
-  if (!content && !hasToolCalls) {
-    return { refused: true, reason: "пустой ответ без действий (генерация оборвалась)" };
-  }
-  // Обрыв по лимиту токенов до того, как модель что-либо решила: короткий
-  // огрызок мысли не пригоден, ход стоит перегенерировать.
+  // Обрыв по лимиту токенов до действия: либо размышления съели весь max_tokens,
+  // либо короткий огрызок мысли — переносим ход на страховку / сигнализируем.
   if (finishReason === "length" && !hasToolCalls && content.length < 200) {
-    return { refused: true, reason: "ответ оборван по лимиту токенов до действия" };
+    return {
+      refused: true,
+      reason: hasReasoning
+        ? "размышления модели исчерпали лимит max_tokens до действия"
+        : "ответ оборван по лимиту токенов до действия",
+    };
+  }
+  // Тихий обрыв (Gemini и др.): 200 OK, но ни мыслей, ни действий.
+  // На it > 0 (allowEmpty) модель имеет право просто завершить ход молча.
+  if (!content && !hasToolCalls && !allowEmpty) {
+    return { refused: true, reason: "пустой ответ без действий (генерация оборвалась)" };
   }
 
   const texts = hasToolCalls ? [content, ...toolCallArguments] : [content];
@@ -113,13 +123,20 @@ export function detectRefusal(input: {
   return { refused: false, reason: "" };
 }
 
-/** Вердикт по CompletionResult (контент + аргументы тулов + finish_reason). */
-function refusalVerdict(completion: CompletionResult): RefusalVerdict {
+/** Вердикт по CompletionResult (контент + аргументы тулов + finish_reason + reasoning). */
+function refusalVerdict(completion: CompletionResult, allowEmpty = false): RefusalVerdict {
   const content = typeof completion.message.content === "string" ? completion.message.content.trim() : "";
   const toolCallArguments = Array.isArray(completion.message.tool_calls)
     ? completion.message.tool_calls.map((tc) => tc.function?.arguments ?? "")
     : [];
-  return detectRefusal({ content, toolCallArguments, finishReason: completion.finishReason });
+  const hasReasoning = Boolean(completion.message.reasoning?.trim());
+  return detectRefusal({
+    content,
+    toolCallArguments,
+    finishReason: completion.finishReason,
+    allowEmpty,
+    hasReasoning,
+  });
 }
 
 /**
@@ -167,12 +184,13 @@ export interface FallbackOutcome {
 export async function chatWithFallback(
   opts: ChatOptions,
   fallback: FallbackProviderConfig | null,
-  attemptTimeoutMs = 180_000
+  attemptTimeoutMs = 180_000,
+  allowEmpty = false
 ): Promise<FallbackOutcome> {
   const started = Date.now();
   try {
     const completion = await chatCompletion(opts);
-    const verdict = refusalVerdict(completion);
+    const verdict = refusalVerdict(completion, allowEmpty);
     if (!verdict.refused || !fallback) {
       return { completion, usedFallback: false, primary: null };
     }
@@ -206,13 +224,19 @@ export async function chatWithFallback(
   }
 }
 
-/** Страховочная попытка: тот же контекст + системная приставка, свой таймаут. */
+/** Страховочная попытка: вливаем приставку в первый system prompt (без дубля role="system"). */
 async function callFallback(
   opts: ChatOptions,
   fallback: FallbackProviderConfig,
   timeoutMs: number
 ): Promise<CompletionResult> {
-  const messages: ChatMessage[] = [{ role: "system", content: FALLBACK_NUDGE }, ...opts.messages];
+  const messages: ChatMessage[] =
+    opts.messages[0]?.role === "system" && typeof opts.messages[0].content === "string"
+      ? [
+          { ...opts.messages[0], content: `${FALLBACK_NUDGE}\n\n${opts.messages[0].content}` },
+          ...opts.messages.slice(1),
+        ]
+      : [{ role: "system", content: FALLBACK_NUDGE }, ...opts.messages];
   const signal = opts.signal
     ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)])
     : AbortSignal.timeout(timeoutMs);
@@ -221,6 +245,8 @@ async function callFallback(
     provider: fallback.provider,
     model: fallback.model,
     messages,
+    // У страховки свой ключ кэша, чтобы не смешивать с основным провайдером
+    cacheKey: opts.cacheKey ? `${opts.cacheKey}-fb` : undefined,
     signal,
   });
 }

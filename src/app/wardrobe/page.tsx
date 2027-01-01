@@ -16,6 +16,7 @@ import {
   Textarea,
 } from "@/components/ui";
 import { api, apiDelete, apiPatch, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import { EmojiPicker } from "@/components/EmojiPicker";
 import type { AttributeDef, Character, ClothingSlot, Garment, ToolEffect } from "@/lib/types";
 
@@ -153,7 +154,12 @@ const startCreate = () => {
   };
 
   const remove = async (g: Garment) => {
-    if (!confirm(`Удалить предмет «${g.name}»? Он исчезнет и из гардеробов персонажей.`)) return;
+    const ok = await confirmDialog({
+      title: `Удалить предмет «${g.name}»?`,
+      message: "Он исчезнет из каталога и из гардеробов персонажей.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/garments/${g.id}`);

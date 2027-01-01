@@ -6,9 +6,12 @@ import {
   getProvider,
   getScene,
   getSceneGoals,
+  getSceneLeftIds,
   getSceneParticipants,
+  getSceneRelations,
   getSceneSchemas,
   getValidationSchema,
+  knowledgeOf,
   updateScene,
 } from "@/db/queries";
 import { getEngine } from "@/lib/engine/engine";
@@ -16,7 +19,7 @@ import { ApiError, jsonError, parseBody, parseId, sceneSchema } from "@/lib/api"
 
 type Ctx = { params: Promise<{ id: string }> };
 
-/** GET — сцена + участники (с провайдерами и схемами) + runtime-статус движка. */
+/** GET — сцена + участники (с провайдерами, схемами, знаниями) + отношения + runtime-статус движка. */
 export async function GET(_req: Request, { params }: Ctx) {
   try {
     const { id } = await params;
@@ -25,6 +28,7 @@ export async function GET(_req: Request, { params }: Ctx) {
     if (!scene) throw new ApiError(404, "Сцена не найдена");
     const schemaIds = getSceneSchemas(sid);
     const goals = getSceneGoals(sid);
+    const leftSet = new Set(getSceneLeftIds(sid));
     const participants = getSceneParticipants(sid)
       .map((cid) => {
         const c = getCharacter(cid);
@@ -38,11 +42,14 @@ export async function GET(_req: Request, { params }: Ctx) {
           validationSchemaId: schema?.id ?? null,
           validationSchemaName: schema?.name ?? null,
           goal: goals[cid] ?? null,
+          leftScene: leftSet.has(cid),
+          knowledge: knowledgeOf(cid),
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
+    const relations = getSceneRelations(sid);
     const runtime = getEngine().getRuntime(sid);
-    return NextResponse.json({ scene, participants, runtime });
+    return NextResponse.json({ scene, participants, relations, runtime });
   } catch (e) {
     return jsonError(e);
   }

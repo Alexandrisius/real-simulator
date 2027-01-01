@@ -24,6 +24,7 @@ import {
 } from "@/components/ui";
 import { Dropdown } from "@/components/Dropdown";
 import { api, apiDelete, apiPatch, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import type { Tool, ValidationSchema, ValidationStep } from "@/lib/types";
 
 interface FormState {
@@ -96,7 +97,12 @@ export default function SchemasPage() {
   };
 
   const remove = async (s: ValidationSchema) => {
-    if (!confirm(`Удалить схему «${s.name}»? Привязки в сценах будут отвязаны.`)) return;
+    const ok = await confirmDialog({
+      title: `Удалить схему «${s.name}»?`,
+      message: "Привязки этой схемы в сценах будут отвязаны.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/schemas/${s.id}`);

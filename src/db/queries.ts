@@ -1520,6 +1520,10 @@ interface SceneRow {
   cursor: number | bigint;
   spent_api_calls: number | bigint;
   spent_tokens: number | bigint;
+  spent_prompt_tokens?: number | bigint;
+  spent_cached_tokens?: number | bigint;
+  spent_cost_usd?: number;
+  initial_relations?: string | null;
   created_at: string;
 }
 
@@ -1533,6 +1537,9 @@ function mapScene(r: SceneRow): Scene {
     cursor: Number(r.cursor),
     spentApiCalls: Number(r.spent_api_calls ?? 0),
     spentTokens: Number(r.spent_tokens ?? 0),
+    spentPromptTokens: Number(r.spent_prompt_tokens ?? 0),
+    spentCachedTokens: Number(r.spent_cached_tokens ?? 0),
+    spentCostUsd: Number(r.spent_cost_usd ?? 0),
     createdAt: r.created_at,
   };
 }
@@ -1661,11 +1668,26 @@ export function setSceneCursor(id: number, cursor: number): void {
   getDb().prepare("UPDATE scenes SET cursor = ? WHERE id = ?").run(cursor, id);
 }
 
-/** Накопить расход сцены: +N вызовов API, +K токенов. */
-export function incrementSceneSpend(id: number, apiCalls: number, tokens: number): void {
+/** Накопить расход сцены: +N вызовов API, +K токенов, входные/кэшированные токены и стоимость USD. */
+export function incrementSceneSpend(
+  id: number,
+  apiCalls: number,
+  tokens: number,
+  promptTokens = 0,
+  cachedTokens = 0,
+  costUsd = 0
+): void {
   getDb()
-    .prepare("UPDATE scenes SET spent_api_calls = spent_api_calls + ?, spent_tokens = spent_tokens + ? WHERE id = ?")
-    .run(apiCalls, tokens, id);
+    .prepare(
+      `UPDATE scenes
+       SET spent_api_calls = spent_api_calls + ?,
+           spent_tokens = spent_tokens + ?,
+           spent_prompt_tokens = spent_prompt_tokens + ?,
+           spent_cached_tokens = spent_cached_tokens + ?,
+           spent_cost_usd = spent_cost_usd + ?
+       WHERE id = ?`
+    )
+    .run(apiCalls, tokens, promptTokens, cachedTokens, costUsd, id);
 }
 
 /**
@@ -1684,7 +1706,9 @@ export function resetScene(id: number): void {
     .prepare("UPDATE scene_characters SET left_scene = 0 WHERE scene_id = ?")
     .run(id);
   getDb()
-    .prepare("UPDATE scenes SET cursor = 0, spent_api_calls = 0, spent_tokens = 0, status = 'idle' WHERE id = ?")
+    .prepare(
+      "UPDATE scenes SET cursor = 0, spent_api_calls = 0, spent_tokens = 0, spent_prompt_tokens = 0, spent_cached_tokens = 0, spent_cost_usd = 0, status = 'idle' WHERE id = ?"
+    )
     .run(id);
 }
 
@@ -1737,11 +1761,24 @@ export function resetSceneFull(id: number): void {
     if (Object.keys(merged).length > 0) updateCharacter(cid, { state: merged });
   }
 
-  // Отношения внутри сцены — в ноль (записи удаляются)
+  // Отношения внутри сцены откатываем к снимку на момент рассадки (если сохранён),
+  // иначе обнуляем как раньше — так стартовые отношения кампаний не теряются.
+  const sceneRelRow = db
+    .prepare("SELECT initial_relations FROM scenes WHERE id = ?")
+    .get(id) as unknown as { initial_relations: string | null } | undefined;
   const delRel = db.prepare("DELETE FROM relations WHERE from_id = ? AND to_id = ?");
   for (const a of participants) {
     for (const b of participants) {
       if (a !== b) delRel.run(a, b);
+    }
+  }
+  const initialRels = parseJson<{ fromId: number; toId: number; value: number }[]>(
+    sceneRelRow?.initial_relations,
+    []
+  );
+  for (const r of initialRels) {
+    if (participants.includes(r.fromId) && participants.includes(r.toId) && r.fromId !== r.toId) {
+      setRelation(r.fromId, r.toId, r.value);
     }
   }
   // Взаимная память участников друг о друге — забыть всё
@@ -1755,6 +1792,37 @@ export function resetSceneFull(id: number): void {
   }
 
   resetScene(id);
+}
+
+/** Снять снимок текущих отношений между указанными персонажами сцены. */
+export function snapshotSceneRelations(sceneId: number, characterIds: number[]): void {
+  const rels: { fromId: number; toId: number; value: number }[] = [];
+  for (const a of characterIds) {
+    for (const b of characterIds) {
+      if (a === b) continue;
+      const v = getRelation(a, b);
+      if (v !== 0) rels.push({ fromId: a, toId: b, value: v });
+    }
+  }
+  getDb()
+    .prepare("UPDATE scenes SET initial_relations = ? WHERE id = ?")
+    .run(JSON.stringify(rels), sceneId);
+}
+
+/** Все текущие ненулевые отношения между участниками сцены (для панели Архитектора). */
+export function getSceneRelations(
+  sceneId: number
+): { fromId: number; toId: number; value: number }[] {
+  const ids = getSceneParticipants(sceneId);
+  const out: { fromId: number; toId: number; value: number }[] = [];
+  for (const a of ids) {
+    for (const b of ids) {
+      if (a === b) continue;
+      const v = getRelation(a, b);
+      if (v !== 0) out.push({ fromId: a, toId: b, value: v });
+    }
+  }
+  return out;
 }
 
 export function getSceneParticipants(sceneId: number): number[] {
@@ -1818,6 +1886,19 @@ export function setSceneParticipants(
         const goal = goalFor(cid);
         ins.run(sceneId, cid, i, schemaFor(cid), goal && goal.trim() ? goal.trim() : null, snapshotFor(cid));
       });
+      // Фиксируем стартовые отношения участников на момент рассадки для честного «Заново»
+      const initRels: { fromId: number; toId: number; value: number }[] = [];
+      for (const a of characterIds) {
+        for (const b of characterIds) {
+          if (a === b) continue;
+          const v = getRelation(a, b);
+          if (v !== 0) initRels.push({ fromId: a, toId: b, value: v });
+        }
+      }
+      db.prepare("UPDATE scenes SET initial_relations = ? WHERE id = ?").run(
+        JSON.stringify(initRels),
+        sceneId
+      );
     }
     db.exec("COMMIT");
   } catch (e) {
@@ -2024,6 +2105,61 @@ export function getVisibleEvents(
   return visible.slice(Math.max(0, visible.length - limit));
 }
 
+/**
+ * Стабильное окно видимых событий для KV-кэша (блочная/чанковая обрезка):
+ * 1) Фильтрация по видимости И по заблокированным участникам выполняется ДО обрезки.
+ * 2) Когда событий больше limit, отбрасывание с начала идёт квантами по chunkSize
+ *    (по умолчанию 30), а не по 1 событию на ход. Благодаря этому префикс истории
+ *    остаётся неизменным ~30 ходов подряд и провайдер держит 90%+ cache hit rate.
+ */
+export function getVisibleEventsStable(
+  sceneId: number,
+  characterId: number,
+  limit: number,
+  blockedIds: number[] = [],
+  chunkSize = 30
+): { events: SimEvent[]; droppedCount: number; droppedSummary: string } {
+  const rows = getDb()
+    .prepare("SELECT * FROM events WHERE scene_id = ? ORDER BY id ASC")
+    .all(sceneId) as unknown as EventRow[];
+  const blocked = new Set(blockedIds);
+  const visible = rows
+    .map(mapEvent)
+    .filter((e) => {
+      if (e.type === "system") return false;
+      if (e.actorId != null && blocked.has(e.actorId)) return false;
+      if (e.actorId === characterId) return true;
+      // Чужие мысли (speech) в контекст не попадают — отсекаем сразу, чтобы не засорять окно
+      if (e.type === "speech") return false;
+      if (e.audience === "all") return true;
+      if (Array.isArray(e.audience)) return e.audience.includes(characterId);
+      return false;
+    });
+
+  if (visible.length <= limit) {
+    return { events: visible, droppedCount: 0, droppedSummary: "" };
+  }
+  const step = Math.max(10, Math.min(chunkSize, Math.floor(limit / 2) || 10));
+  const drop = Math.ceil((visible.length - limit) / step) * step;
+  const dropped = visible.slice(0, drop);
+  const kept = visible.slice(drop);
+
+  // Детерминированный компактный дайджест отрезанного блока (не меняется, пока drop фиксирован)
+  const summaryLines: string[] = [];
+  for (const ev of dropped) {
+    if (ev.type === "director" && ev.payload.text) {
+      summaryLines.push(`• ${ev.payload.text.slice(0, 120)}`);
+    } else if (ev.type === "action") {
+      for (const c of ev.payload.calls ?? []) {
+        if (!c.ok) continue;
+        if (c.observation) summaryLines.push(`• ${c.observation.slice(0, 120)}`);
+      }
+    }
+  }
+  const droppedSummary = summaryLines.slice(-15).join("\n");
+  return { events: kept, droppedCount: dropped.length, droppedSummary };
+}
+
 export function countSceneEvents(sceneId: number): number {
   const row = getDb()
     .prepare("SELECT COUNT(*) AS n FROM events WHERE scene_id = ?")
@@ -2044,6 +2180,11 @@ interface ApiLogRow {
   response_json: string | null;
   error: string | null;
   latency_ms: number | bigint | null;
+  prompt_tokens?: number | bigint | null;
+  cached_tokens?: number | bigint | null;
+  completion_tokens?: number | bigint | null;
+  reasoning_tokens?: number | bigint | null;
+  cost_usd?: number | null;
   created_at: string;
 }
 
@@ -2059,6 +2200,11 @@ function mapApiLog(r: ApiLogRow): ApiLog {
     responseJson: r.response_json,
     error: r.error,
     latencyMs: r.latency_ms == null ? null : Number(r.latency_ms),
+    promptTokens: r.prompt_tokens == null ? null : Number(r.prompt_tokens),
+    cachedTokens: r.cached_tokens == null ? null : Number(r.cached_tokens),
+    completionTokens: r.completion_tokens == null ? null : Number(r.completion_tokens),
+    reasoningTokens: r.reasoning_tokens == null ? null : Number(r.reasoning_tokens),
+    costUsd: r.cost_usd == null ? null : Number(r.cost_usd),
     createdAt: r.created_at,
   };
 }
@@ -2075,13 +2221,23 @@ export function appendApiLog(
     responseJson: string | null;
     error: string | null;
     latencyMs: number;
+    promptTokens?: number | null;
+    cachedTokens?: number | null;
+    completionTokens?: number | null;
+    reasoningTokens?: number | null;
+    costUsd?: number | null;
   }
 ): ApiLog {
   const ts = now();
+  const promptTokens = data.promptTokens ?? null;
+  const cachedTokens = data.cachedTokens ?? null;
+  const completionTokens = data.completionTokens ?? null;
+  const reasoningTokens = data.reasoningTokens ?? null;
+  const costUsd = data.costUsd ?? null;
   const res = db
     .prepare(
-      `INSERT INTO api_logs (scene_id, character_id, turn, iteration, model, request_json, response_json, error, latency_ms, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO api_logs (scene_id, character_id, turn, iteration, model, request_json, response_json, error, latency_ms, prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens, cost_usd, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       data.sceneId,
@@ -2093,6 +2249,11 @@ export function appendApiLog(
       data.responseJson,
       data.error,
       data.latencyMs,
+      promptTokens,
+      cachedTokens,
+      completionTokens,
+      reasoningTokens,
+      costUsd,
       ts
     );
   return {
@@ -2107,6 +2268,11 @@ export function appendApiLog(
     responseJson: data.responseJson,
     error: data.error,
     latencyMs: data.latencyMs,
+    promptTokens,
+    cachedTokens,
+    completionTokens,
+    reasoningTokens,
+    costUsd,
   };
 }
 

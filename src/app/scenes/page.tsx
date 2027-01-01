@@ -18,6 +18,7 @@ import {
 } from "@/components/ui";
 import { Dropdown } from "@/components/Dropdown";
 import { api, apiDelete, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import type { Character, Place, Scene, SceneConfig, ValidationSchema } from "@/lib/types";
 
 /** Варианты места действия: только реестр мест (/api/places) плюс «не задано». */
@@ -127,7 +128,12 @@ export default function ScenesPage() {
   };
 
   const remove = async (s: Scene) => {
-    if (!confirm(`Удалить сцену «${s.name}» вместе со всей историей?`)) return;
+    const ok = await confirmDialog({
+      title: `Удалить сцену «${s.name}»?`,
+      message: "Сцена будет удалена вместе со всей историей событий и логами.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/scenes/${s.id}`);

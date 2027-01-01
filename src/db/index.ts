@@ -368,6 +368,7 @@ function ensureSchemaLocked(db: DB): void {
   migrateCharacters(db);
   migrateScenes(db);
   migrateSceneCharacters(db);
+  migrateApiLogs(db);
   migrateTools(db);
   migrateProducts(db);
   migrateAttributes(db);
@@ -490,7 +491,7 @@ function migrateSceneCharacters(db: DB): void {
   }
 }
 
-/** Миграция старых баз: счётчики расходов сцены (вызовы API и токены). */
+/** Миграция старых баз: счётчики расходов сцены (вызовы API, токены, кэш, стоимость) и снимок стартовых отношений. */
 function migrateScenes(db: DB): void {
   const cols = db.prepare("PRAGMA table_info(scenes)").all() as unknown as {
     name: string;
@@ -500,6 +501,41 @@ function migrateScenes(db: DB): void {
   }
   if (!cols.some((c) => c.name === "spent_tokens")) {
     db.exec("ALTER TABLE scenes ADD COLUMN spent_tokens INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!cols.some((c) => c.name === "spent_prompt_tokens")) {
+    db.exec("ALTER TABLE scenes ADD COLUMN spent_prompt_tokens INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!cols.some((c) => c.name === "spent_cached_tokens")) {
+    db.exec("ALTER TABLE scenes ADD COLUMN spent_cached_tokens INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!cols.some((c) => c.name === "spent_cost_usd")) {
+    db.exec("ALTER TABLE scenes ADD COLUMN spent_cost_usd REAL NOT NULL DEFAULT 0");
+  }
+  if (!cols.some((c) => c.name === "initial_relations")) {
+    // Снимок стартовых отношений между участниками на момент рассадки — для честного «Заново»
+    db.exec("ALTER TABLE scenes ADD COLUMN initial_relations TEXT");
+  }
+}
+
+/** Миграция старых баз: детальная телеметрия токенов, KV-кэша, размышлений и стоимости в api_logs. */
+function migrateApiLogs(db: DB): void {
+  const cols = db.prepare("PRAGMA table_info(api_logs)").all() as unknown as {
+    name: string;
+  }[];
+  if (!cols.some((c) => c.name === "prompt_tokens")) {
+    db.exec("ALTER TABLE api_logs ADD COLUMN prompt_tokens INTEGER");
+  }
+  if (!cols.some((c) => c.name === "cached_tokens")) {
+    db.exec("ALTER TABLE api_logs ADD COLUMN cached_tokens INTEGER");
+  }
+  if (!cols.some((c) => c.name === "completion_tokens")) {
+    db.exec("ALTER TABLE api_logs ADD COLUMN completion_tokens INTEGER");
+  }
+  if (!cols.some((c) => c.name === "reasoning_tokens")) {
+    db.exec("ALTER TABLE api_logs ADD COLUMN reasoning_tokens INTEGER");
+  }
+  if (!cols.some((c) => c.name === "cost_usd")) {
+    db.exec("ALTER TABLE api_logs ADD COLUMN cost_usd REAL");
   }
 }
 

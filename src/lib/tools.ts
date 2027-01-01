@@ -121,7 +121,7 @@ export function validateArgs(
   return null;
 }
 
-/** Подстановка {name} и {параметров} в шаблон наблюдения. */
+/** Подстановка {name} и {параметров} в шаблон наблюдения; незаполненные плейсхолдеры не светятся сырым текстом. */
 export function renderTemplate(
   template: string,
   actorName: string,
@@ -132,6 +132,11 @@ export function renderTemplate(
   for (const [k, v] of Object.entries(args)) {
     out = out.replaceAll(`{${k}}`, String(v ?? ""));
   }
+  // Защита от кривых шаблонов вроде «{name} говорит {to}», когда параметра to нет в схеме
+  out = out
+    .replace(/\s*\{[a-zA-Z0-9_]+\}/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
   return out;
 }
 

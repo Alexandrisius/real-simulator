@@ -17,6 +17,7 @@ import {
   Select,
 } from "@/components/ui";
 import { api, apiDelete, apiPatch, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import { EmojiPicker } from "@/components/EmojiPicker";
 import type { AttributeDef, ClothingSlot, Place, ToolEffect } from "@/lib/types";
 
@@ -172,12 +173,12 @@ export default function AttributesPage() {
   };
 
   const remove = async (a: AttributeDef) => {
-    if (
-      !confirm(
-        `Удалить характеристику «${a.label}»? Значения у персонажей останутся в state, но исчезнут из форм.`
-      )
-    )
-      return;
+    const ok = await confirmDialog({
+      title: `Удалить характеристику «${a.label}»?`,
+      message: "Значения у персонажей останутся в state, но исчезнут из форм.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/attributes/${a.id}`);
@@ -248,8 +249,12 @@ export default function AttributesPage() {
   };
 
   const removeSlot = async (s: ClothingSlot) => {
-    if (!confirm(`Удалить слот «${s.slot}»? Надетые предметы останутся в state персонажей (worn_${s.slot}).`))
-      return;
+    const ok = await confirmDialog({
+      title: `Удалить слот «${s.slot}»?`,
+      message: `Надетые предметы останутся в state персонажей (worn_${s.slot}).`,
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/clothing-slots/${s.slot}`);
@@ -301,7 +306,12 @@ export default function AttributesPage() {
     }
   };
   const removePlace = async (name: string) => {
-    if (!confirm(`Удалить место «${name}»?`)) return;
+    const ok = await confirmDialog({
+      title: `Удалить место «${name}»?`,
+      message: "Место исчезнет из реестра локаций мира.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/places/${encodeURIComponent(name)}`);

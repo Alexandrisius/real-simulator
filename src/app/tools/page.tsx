@@ -18,6 +18,7 @@ import {
   Toggle,
 } from "@/components/ui";
 import { api, apiDelete, apiPatch, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import type {
   AttributeDef,
   Character,
@@ -504,7 +505,12 @@ export default function ToolsPage() {
   };
 
   const remove = async (t: Tool) => {
-    if (!confirm(`Удалить инструмент «${t.title || t.name}»?`)) return;
+    const ok = await confirmDialog({
+      title: `Удалить инструмент «${t.title || t.name}»?`,
+      message: "Инструмент исчезнет у всех персонажей, которым был назначен.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/tools/${t.id}`);
@@ -608,7 +614,12 @@ export default function ToolsPage() {
   };
 
   const removeCombo = async (c: Combo) => {
-    if (!confirm(`Удалить комбо «${c.title}»?`)) return;
+    const ok = await confirmDialog({
+      title: `Удалить комбо «${c.title}»?`,
+      message: "Цепочка перестанет отслеживаться в сценах.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/combos/${c.id}`);

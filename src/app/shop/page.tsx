@@ -17,6 +17,7 @@ import {
 } from "@/components/ui";
 import { Combobox } from "@/components/Combobox";
 import { api, apiDelete, apiPatch, apiPost } from "@/components/api";
+import { confirmDialog } from "@/components/ConfirmHost";
 import { EmojiPicker } from "@/components/EmojiPicker";
 import type { AttributeDef, ClothingSlot, ShopProduct, ToolEffect } from "@/lib/types";
 
@@ -123,7 +124,12 @@ const startCreate = () => {
   };
 
   const remove = async (p: ShopProduct) => {
-    if (!confirm(`Удалить товар «${p.name}»?`)) return;
+    const ok = await confirmDialog({
+      title: `Удалить товар «${p.name}»?`,
+      message: "Товар исчезнет с витрины магазина.",
+      confirmLabel: "Удалить",
+    });
+    if (!ok) return;
     setError("");
     try {
       await apiDelete(`/api/products/${p.id}`);

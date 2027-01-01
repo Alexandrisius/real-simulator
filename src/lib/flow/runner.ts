@@ -410,15 +410,26 @@ export class FlowRunner {
       }
     }
     const lines: string[] = [];
-    for (const ev of visible.slice(-10)) {
+    for (const ev of visible.slice(-14)) {
+      // Эпистемика: чужие speech-события — это чужие внутренние мысли, они НЕ попадают в рекап!
       if (ev.type === "speech") {
-        lines.push(`${nameById.get(ev.actorId ?? -1) ?? "Кто-то"}: «${(ev.payload.text ?? "").slice(0, 160)}»`);
+        if (ev.actorId === characterId && ev.payload.text) {
+          lines.push(`Твоя мысль: «${ev.payload.text.slice(0, 140)}»`);
+        }
       } else if (ev.type === "action") {
         const obs = (ev.payload.calls ?? [])
+          .filter(
+            (c) =>
+              ev.actorId === characterId ||
+              c.audience === "all" ||
+              (Array.isArray(c.audience) && c.audience.includes(characterId))
+          )
           .map((c) => c.observation)
           .filter(Boolean)
           .join("; ");
-        if (obs) lines.push(obs.slice(0, 160));
+        if (obs) lines.push(obs.slice(0, 180));
+      } else if (ev.type === "director" && ev.payload.text) {
+        lines.push(ev.payload.text.slice(0, 160));
       }
     }
     if (lines.length > 0) parts.push(lines.slice(-8).join("\n"));

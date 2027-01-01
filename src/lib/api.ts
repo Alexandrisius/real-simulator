@@ -156,7 +156,7 @@ export const characterSchema = z.object({
   fallbackProviderId: z.number().int().positive().nullable().optional(),
   fallbackModel: z.string().optional().default(""),
   temperature: z.number().min(0).max(2).optional().default(0.8),
-  maxTokens: z.number().int().min(16).max(128000).optional().default(1024),
+  maxTokens: z.number().int().min(16).max(128000).optional().default(4096),
   toolIds: z.array(z.number().int().positive()).optional().default([]),
   state: z.record(z.unknown()).optional().default({}),
   isHuman: z.boolean().optional().default(false),
@@ -206,7 +206,7 @@ export const sceneConfigSchema = z.object({
   allowAgentStops: z.boolean().optional(),
   /** Авто-финиш: условия + задержка; null = выключить */
   finish: sceneFinishSchema.nullable().optional(),
-  place: z.string().max(40, "Место — до 40 символов").optional(),
+  place: z.string().max(60, "Место — до 60 символов").optional(),
 });
 
 export const saySchema = z.object({
@@ -218,6 +218,8 @@ export const actSchema = z.object({
   characterId: z.number().int().positive(),
   toolName: z.string().min(1),
   args: z.record(z.unknown()).optional().default({}),
+  /** Если true — не запускать авто-продолжение сцены после этого действия (для многошагового хода человека) */
+  noAutoResume: z.boolean().optional().default(false),
 });
 
 export const sceneSchema = z.object({
@@ -254,6 +256,8 @@ export const validationSchemaSchema = z.object({
 export const injectSchema = z.object({
   text: z.string().min(1, "Текст обязателен"),
   audience: z.union([z.literal("all"), z.array(z.number().int().positive())]),
+  /** Тип личной инъекции: мягкая мысль (thought) или сильное/безумное желание (impulse). */
+  kind: z.enum(["thought", "impulse"]).optional().default("thought"),
 });
 
 // ---- Флоу: канвас сценариев ----
@@ -374,8 +378,8 @@ export const garmentSchema = z.object({
   name: z
     .string()
     .min(1, "Название обязательно")
-    .max(40, "Название — до 40 символов")
-    .regex(/^[а-яёa-z0-9][а-яёa-z0-9\s-]*$/i, "Буквы, цифры, пробел и дефис"),
+    .max(60, "Название — до 60 символов")
+    .regex(/^[а-яёa-z0-9«"][а-яёa-z0-9\s\-«»".,()]*$/i, "Буквы, цифры, пробел, кавычки и дефис"),
   emoji: z.string().optional().default("👕"),
   description: z.string().max(300).optional().default(""),
   /** Слот из реестра clothing_slots ('' = предмет без слота) */
@@ -471,8 +475,8 @@ export const placeSchema = z.object({
   name: z
     .string()
     .min(1, "Название обязательно")
-    .max(40, "Название — до 40 символов")
-    .regex(/^[а-яёa-z0-9][а-яёa-z0-9\s-]*$/i, "Буквы, цифры, пробел и дефис"),
+    .max(60, "Название — до 60 символов")
+    .regex(/^[а-яёa-z0-9«"][а-яёa-z0-9\s\-«»".,()]*$/i, "Буквы, цифры, пробел, кавычки и дефис"),
   description: z.string().max(200).optional().default(""),
   position: z.number().int().min(0).max(1000).optional().default(0),
 });
